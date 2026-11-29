@@ -9,7 +9,7 @@ set -euo pipefail
 BRANCH=${UTTER_DEPLOY_BRANCH:-cross-platform-app}
 REPO=/opt/utter-deploy/repo
 STATE=/opt/utter-deploy/deployed
-FILES=(utter_server.py utter_accounts.py cleanup_prompt.txt hinglish_rule.txt)
+FILES=(utter_server.py utter_accounts.py cleanup_prompt.txt hinglish_rule.txt requirements.txt)
 declare -A WS_PORT=([a]=18191 [b]=28191)
 
 [ -d "$REPO/.git" ] || git clone -q --branch "$BRANCH" https://github.com/arunkukrety/utter.git "$REPO"
@@ -26,6 +26,10 @@ old=${running:-}
 new=$([ "$old" = a ] && echo b || echo a)
 
 mkdir -p "/opt/utter-server/$new"
+# Dependencies belong to the idle slot; failure leaves the live slot untouched.
+python3 -m venv "/opt/utter-server/$new/.venv"
+"/opt/utter-server/$new/.venv/bin/python" -m pip install --disable-pip-version-check -q -r server/requirements.txt
+"/opt/utter-server/$new/.venv/bin/python" -m unittest discover -s tests -p 'test_server_async.py'
 for f in "${FILES[@]}"; do install -m 644 "server/$f" "/opt/utter-server/$new/$f"; done
 systemctl restart "utter-server@$new"
 

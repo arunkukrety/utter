@@ -7,7 +7,7 @@ Wants=network-online.target
 EnvironmentFile=/etc/utter-server/env
 # the instance's own ports: UTTER_PORT / UTTER_WS_PORT (a: 18190/18191, b: 28190/28191)
 EnvironmentFile=/etc/utter-server/%i.env
-ExecStart=/usr/bin/python3 /opt/utter-server/%i/utter_server.py
+ExecStart=/opt/utter-server/%i/.venv/bin/python /opt/utter-server/%i/utter_server.py
 Restart=on-failure
 RestartSec=2
 # SIGTERM drains: no new dictations, in-flight ones finish (server's DRAIN_S = 30 s), then it exits

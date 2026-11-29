@@ -12,14 +12,14 @@ ElevenLabs Scribe v2 (batch) on the recording, then Groq cleanup, so the app mak
        -> one text frame with the same JSON as /dictate. The upload overlaps the speaking, so only the last moment
        is left to send when they stop.
 
-Standard library only. Listens on 127.0.0.1; a Cloudflare tunnel puts HTTPS in front of it. Keys and the token come
+Uses aiohttp for asynchronous provider HTTP. Listens on 127.0.0.1; a Cloudflare tunnel puts HTTPS in front of it. Keys and the token come
 from the environment (systemd EnvironmentFile), never from the request. Provider connections are kept open and reused,
 so a request pays no handshake to ElevenLabs or Groq.
 """
-import re, asyncio, contextvars, hashlib, http.client, json, os, secrets, subprocess, threading, time, unicodedata
+import re, asyncio, contextvars, hashlib, json, os, secrets, threading, time, unicodedata
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import aiohttp
 from urllib.parse import parse_qs, urlparse
 
 import utter_accounts as accounts
@@ -44,8 +44,8 @@ OPENROUTER_STT_MODEL = os.environ.get("OPENROUTER_STT_MODEL", "assemblyai/univer
 # for universal-3-5-pro (2026-11-16). Used only when OpenRouter reports no cost.
 OPENROUTER_STT_USD_PER_HOUR = float(os.environ.get("OPENROUTER_STT_USD_PER_HOUR", "0.21"))
 
-# What the current dictation's provider calls cost: a callable taking (part, microdollars), set per dictation. Threads
-# started for it (asyncio.to_thread, the race) carry it along, so a race's loser that finishes later is still charged.
+# What the current dictation's provider calls cost. Async tasks inherit this context, so a cleanup race's
+# loser is still charged to the correct dictation when it finishes after the response.
 # Parts (accounts.PARTS): "stt" (AssemblyAI), "cleanup_model1" and "cleanup_model2" (the first and second racer of a
 # cleanup race, whatever model or provider each is), "other" (any other paid cleanup call).
 _bill = contextvars.ContextVar("bill", default=None)
@@ -192,59 +192,77 @@ CLEANUP_PROMPT_ROMAN = "\n".join(_lines[:-1] + [open(os.path.join(os.path.dirnam
                                                  _lines[-1]])  # before "Reply with only the cleaned text."
 
 HOSTS = ("api.elevenlabs.io", "api.groq.com", "api.surplusintelligence.ai", "openrouter.ai", "api.cartesia.ai", "api.cerebras.ai")
-POOL_SIZE = 2  # open, ready connections kept per provider
-FRESH_S = 45   # replace an idle connection before the provider drops it
-_pool = {h: [] for h in HOSTS}  # host -> [(connection, opened_at)]
-_lock = threading.Lock()
+# One session per event loop. Bound socket growth without the old five-thread queue.
+HTTP_CONNECTIONS = 128
+HTTP_CONNECTIONS_PER_HOST = 128
+_http = None
+_provider_loop = None
+_provider_tasks = set()
 
 
-def _open(host: str):
-    c = http.client.HTTPSConnection(host, timeout=TIMEOUT_S)
-    c.connect()  # TCP + TLS now, not on the request path
-    return c, time.monotonic()
+def provider_task(coro):
+    """Keep paid work alive after an early answer, including the losing cleanup call."""
+    task = asyncio.create_task(coro)
+    _provider_tasks.add(task)
+    def finished(done):
+        _provider_tasks.discard(done)
+        if not done.cancelled():
+            done.exception()  # retrieve failures even when a winning racer already returned
+    task.add_done_callback(finished)
+    return task
 
 
-def take(host: str) -> http.client.HTTPSConnection:
-    with _lock:
-        while _pool[host]:
-            c, opened = _pool[host].pop()
-            if time.monotonic() - opened < FRESH_S:
-                return c
-            c.close()
-    return _open(host)[0]  # pool empty: connect now (a cold request)
+def sync_provider(coro):
+    """Compatibility for the legacy threaded HTTP endpoint; never called on the event loop."""
+    try:
+        on_provider_loop = asyncio.get_running_loop() is _provider_loop
+    except RuntimeError:
+        on_provider_loop = False
+    if on_provider_loop:
+        coro.close()
+        raise RuntimeError("sync_provider cannot run on the provider event loop")
+    if _provider_loop is None or not _provider_loop.is_running():
+        coro.close()
+        raise RuntimeError("provider event loop is not running")
+    async def run():
+        return await provider_task(coro)
+    return asyncio.run_coroutine_threadsafe(run(), _provider_loop).result()
 
 
-def give_back(host: str, c) -> None:
-    with _lock:
-        if len(_pool[host]) < POOL_SIZE:
-            _pool[host].append((c, time.monotonic()))
-            return
-    c.close()
-
-
-def call(host: str, method: str, path: str, body: bytes, headers: dict, timeout: float = TIMEOUT_S):
-    """Send on a ready connection from the pool; if the provider closed it, open a fresh one and resend once."""
+async def call_response(host: str, method: str, path: str, body: bytes, headers: dict,
+                        timeout: float = TIMEOUT_S):
+    """Shared async HTTP transport. Preserve one transport retry and expose billing headers."""
+    if _http is None:
+        raise RuntimeError("provider HTTP session is not running")
     for attempt in (1, 2):
-        c = take(host) if attempt == 1 else _open(host)[0]  # the retry never trusts the pool again
-        c.timeout = timeout
-        if c.sock:
-            c.sock.settimeout(timeout)
         try:
-            c.request(method, path, body, headers)
-            r = c.getresponse()
-            data = r.read()
-            give_back(host, c)
-            return r.status, data
-        except (http.client.HTTPException, ConnectionError, OSError):
-            c.close()
+            async with _http.request(method, f"https://{host}{path}", data=body, headers=headers,
+                                     allow_redirects=False, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                return response.status, await response.read(), response.headers
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError):
             if attempt == 2:
                 raise
 
 
-def to_mp3(audio: bytes) -> bytes:
-    """The Surplus key market prices WAV and MP3 only, so Opus is converted for that route (~50 ms here)."""
-    return subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", "32k", "-f", "mp3",
-                           "pipe:1"], input=audio, capture_output=True, timeout=20).stdout
+async def call(host: str, method: str, path: str, body: bytes, headers: dict, timeout: float = TIMEOUT_S):
+    status, data, _ = await call_response(host, method, path, body, headers, timeout)
+    return status, data
+
+
+async def to_mp3(audio: bytes) -> bytes:
+    """Convert Opus for routes that accept MP3 without blocking the event loop."""
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", "32k", "-f", "mp3", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(audio), timeout=20)
+        if proc.returncode:
+            raise RuntimeError("audio conversion failed")
+        return output
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 STT_MODELS = {"openrouter": OPENROUTER_STT_MODEL, "cartesia": CARTESIA_STT_MODEL}  # others are set further down
@@ -275,14 +293,14 @@ def foreign_script(text: str) -> bool:
     return any(c.isalpha() and not unicodedata.name(c, "").startswith(("LATIN", "DEVANAGARI")) for c in text)
 
 
-def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3", stt_model: str = "",
+async def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3", stt_model: str = "",
                stt_provider: str = "") -> str:
     """stt_model picks the OpenRouter model (a plan's choice); empty means OPENROUTER_STT_MODEL. stt_provider is the
     OpenRouter host to try first (others remain as fallbacks); empty lets OpenRouter choose."""
     t0 = time.monotonic()
     or_model = stt_model or OPENROUTER_STT_MODEL
     if route == "surplus" and fmt != "mp3":
-        mp3, fmt = to_mp3(mp3), "mp3"
+        mp3, fmt = await to_mp3(mp3), "mp3"
     filename, ctype = ("dictation.ogg", "audio/ogg") if fmt == "ogg" else ("dictation.mp3", "audio/mpeg")
     b = "utter" + secrets.token_hex(8)
     fields = {"model_id": SCRIBE_MODEL, "tag_audio_events": "false"}
@@ -300,7 +318,7 @@ def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3
                          for k, v in gfields.items())
         gbody += (f"--{g}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
                   f"Content-Type: {ctype}\r\n\r\n").encode() + mp3 + f"\r\n--{g}--\r\n".encode()
-        status, data = call("api.groq.com", "POST", "/openai/v1/audio/transcriptions", gbody,
+        status, data = await call("api.groq.com", "POST", "/openai/v1/audio/transcriptions", gbody,
                             {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": f"multipart/form-data; boundary={g}"})
     elif route == "cartesia":
         c = "utter" + secrets.token_hex(8)
@@ -311,7 +329,7 @@ def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3
         cbody += (f"--{c}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
                   f"Content-Type: {ctype}\r\n\r\n").encode() + mp3 + f"\r\n--{c}--\r\n".encode()
         try:
-            status, data = call("api.cartesia.ai", "POST", "/stt", cbody,
+            status, data = await call("api.cartesia.ai", "POST", "/stt", cbody,
                                 {"X-API-Key": CARTESIA_KEY, "Cartesia-Version": "2026-03-01",
                                  "Content-Type": f"multipart/form-data; boundary={c}"})
         except Exception as exc:
@@ -319,7 +337,7 @@ def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3
         if status != 200:  # Cartesia is down or refused: the dictation still gets Groq Whisper
             print(time.strftime("%H:%M:%S"), f"cartesia stt failed ({status} {data[:120]!r}); using groq", flush=True)
             log_call("stt", CARTESIA_STT_MODEL, "cartesia", t0, status, error=data[:300].decode(errors="replace"))
-            return transcribe(mp3, language, "groq", fmt)
+            return await transcribe(mp3, language, "groq", fmt)
     elif route == "openrouter":
         o = "utter" + secrets.token_hex(8)
         ofields = {"model": or_model, "response_format": "verbose_json",  # verbose: it carries the confidence
@@ -330,19 +348,19 @@ def transcribe(mp3: bytes, language: str, route: str = "direct", fmt: str = "mp3
         obody += (f"--{o}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
                   f"Content-Type: {ctype}\r\n\r\n").encode() + mp3 + f"\r\n--{o}--\r\n".encode()
         try:
-            status, data = call("openrouter.ai", "POST", "/api/v1/audio/transcriptions", obody,
+            status, data = await call("openrouter.ai", "POST", "/api/v1/audio/transcriptions", obody,
                                 {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": f"multipart/form-data; boundary={o}"})
         except Exception as exc:
             status, data = 0, str(exc).encode()
         if status != 200:  # OpenRouter or AssemblyAI is down: the dictation still gets Groq Whisper
             print(time.strftime("%H:%M:%S"), f"openrouter stt failed ({status} {data[:120]!r}); using groq", flush=True)
             log_call("stt", or_model, "openrouter", t0, status, error=data[:300].decode(errors="replace"))
-            return transcribe(mp3, language, "groq", fmt)
+            return await transcribe(mp3, language, "groq", fmt)
     elif route == "surplus":  # the same Scribe v2, through the Surplus key market
-        status, data = call("api.surplusintelligence.ai", "POST", "/v1/resources/elevenlabs/v1/speech-to-text", body,
+        status, data = await call("api.surplusintelligence.ai", "POST", "/v1/resources/elevenlabs/v1/speech-to-text", body,
                             {"xi-api-key": SURPLUS_KEY, "Content-Type": f"multipart/form-data; boundary={b}"})
     else:
-        status, data = call("api.elevenlabs.io", "POST", "/v1/speech-to-text", body,
+        status, data = await call("api.elevenlabs.io", "POST", "/v1/speech-to-text", body,
                             {"xi-api-key": ELEVENLABS_KEY, "Content-Type": f"multipart/form-data; boundary={b}"})
     model = or_model if route == "openrouter" else STT_MODELS.get(route) or (GROQ_STT_MODEL if route == "groq" else SCRIBE_MODEL)
     if status != 200:
@@ -380,12 +398,12 @@ def routes_for(user: str, q: dict) -> tuple:
             pick(q, "cleanup", DEFAULT_CLEANUP, ("groq", "surplus", "none", "openrouter", "cerebras", "race", "orrace", "orslot1", "orslot2")), "")
 
 
-def clean(text: str, provider: str = "groq", roman: bool = False) -> str:
+async def clean(text: str, provider: str = "groq", roman: bool = False) -> str:
     """Cleaned text, or the raw transcript if cleanup stalls or fails: a dictation is never lost to cleanup."""
     if len(text.split()) < 3:  # "Yes.", "Thank you." — nothing to clean, so no cleanup call (its cost and ~0.25 s)
         return text
     try:
-        out = TAGS.sub("", _clean(text, provider, roman)).strip()
+        out = TAGS.sub("", await _clean(text, provider, roman)).strip()
     except Exception as exc:
         print(time.strftime("%H:%M:%S"), f"cleanup ({provider}) failed, sending the raw transcript: {str(exc)[:150]}", flush=True)
         return text
@@ -419,7 +437,7 @@ def looks_like_answer(raw: str, out: str) -> bool:
 URDU_SCRIPT = re.compile(r"[\u0600-\u06ff]")  # AssemblyAI with no language hint sometimes writes spoken Hindi as Urdu
 
 
-def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
+async def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
     t0 = time.monotonic()
     prompt = CLEANUP_PROMPT_ROMAN if roman else CLEANUP_PROMPT
     if URDU_SCRIPT.search(text):  # the general prompt rule alone was ignored on short sentences; say it for this one
@@ -428,27 +446,27 @@ def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
     # tagged so a dictated instruction ("show me an example") reads as text to clean, not a request to the model
     msgs = [{"role": "system", "content": prompt}, {"role": "user", "content": f"<transcript>\n{text}\n</transcript>"}]
     if provider == "race":
-        return _race(msgs, len(text.split()), DIRECT_RACERS)
+        return await _race(msgs, len(text.split()), DIRECT_RACERS)
     if provider in ("orrace", "orslot1", "orslot2"):  # both cleanup_models racing, or one of them alone (the cost cap)
         racers, first = openrouter_racers(), 1
         if provider != "orrace":
             first = int(provider[-1])
             racers = racers[first - 1:first]
         try:
-            return _race(msgs, len(text.split()), racers, first)
+            return await _race(msgs, len(text.split()), racers, first)
         except Exception as exc:
             print(time.strftime("%H:%M:%S"), f"{provider} cleanup failed ({str(exc)[:160]}); using cerebras", flush=True)
-            return _clean(text, "cerebras", roman)
+            return await _clean(text, "cerebras", roman)
     if provider == "surplus":
         body = json.dumps({"model": SURPLUS_CLEANUP_MODEL, "temperature": 0, "max_tokens": 2 * len(text.split()) + 512,
                            "messages": msgs}).encode()
-        status, data = call("api.surplusintelligence.ai", "POST", "/v1/chat/completions", body,
+        status, data = await call("api.surplusintelligence.ai", "POST", "/v1/chat/completions", body,
                             {"Authorization": f"Bearer {SURPLUS_KEY}", "Content-Type": "application/json"})
     elif provider == "cerebras":
         body = json.dumps({"model": CEREBRAS_CLEANUP_MODEL, "temperature": 0, "max_tokens": 2 * len(text.split()) + 512,
                            "reasoning_effort": "none", "messages": msgs}).encode()
         try:
-            status, data = call("api.cerebras.ai", "POST", "/v1/chat/completions", body,
+            status, data = await call("api.cerebras.ai", "POST", "/v1/chat/completions", body,
                                 {"Authorization": f"Bearer {CEREBRAS_KEY}", "Content-Type": "application/json"},
                                 CLEANUP_TIMEOUT_S)
         except Exception as exc:
@@ -456,12 +474,12 @@ def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
         if status != 200:  # Cerebras down, throttling or stalled: clean on Groq instead
             print(time.strftime("%H:%M:%S"), f"cerebras cleanup failed ({status} {data[:120]!r}); using groq", flush=True)
             log_call("other", CEREBRAS_CLEANUP_MODEL, "cerebras", t0, status, error=data[:300].decode(errors="replace"))
-            return _clean(text, "groq", roman)
+            return await _clean(text, "groq", roman)
     elif provider == "openrouter":
         body = json.dumps({"model": OPENROUTER_CLEANUP_MODEL, "temperature": 0, "max_tokens": 2 * len(text.split()) + 512,
                            "messages": msgs, "provider": {"order": [OPENROUTER_CLEANUP_PROVIDER], "allow_fallbacks": False}}).encode()
         try:
-            status, data = call("openrouter.ai", "POST", "/api/v1/chat/completions", body,
+            status, data = await call("openrouter.ai", "POST", "/api/v1/chat/completions", body,
                                 {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"})
         except Exception as exc:
             status, data = 0, str(exc).encode()
@@ -469,11 +487,11 @@ def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
             print(time.strftime("%H:%M:%S"), f"openrouter cleanup failed ({status} {data[:120]!r}); using groq", flush=True)
             log_call("other", OPENROUTER_CLEANUP_MODEL, "openrouter", t0, status,
                      error=data[:300].decode(errors="replace"))
-            return _clean(text, "groq", roman)
+            return await _clean(text, "groq", roman)
     else:
         body = json.dumps({"model": CLEANUP_MODEL, "temperature": 0, "max_tokens": 2 * len(text.split()) + 512,
                            "messages": msgs, **CLEANUP_EXTRA}).encode()
-        status, data = call("api.groq.com", "POST", "/openai/v1/chat/completions", body,
+        status, data = await call("api.groq.com", "POST", "/openai/v1/chat/completions", body,
                             {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}, CLEANUP_TIMEOUT_S)
     model = {"surplus": SURPLUS_CLEANUP_MODEL, "cerebras": CEREBRAS_CLEANUP_MODEL,
              "openrouter": OPENROUTER_CLEANUP_MODEL}.get(provider, CLEANUP_MODEL)
@@ -512,14 +530,14 @@ any Hindi in Roman letters. Reply with only the notes."""
 MEETING_STT_TIMEOUT_S = 240
 
 
-def meeting_segments(ogg: bytes, language: str, diarize: bool, stt_route: str, stt_model: str,
+async def meeting_segments(ogg: bytes, language: str, diarize: bool, stt_route: str, stt_model: str,
                      stt_provider: str) -> list:
     """A meeting track -> [{"speaker", "start", "end", "text"}], times in seconds from the start of the audio. Speakers
     are "Speaker 1", "Speaker 2"... in order of first appearance when diarize is on, else None. If Scribe through Surplus
     fails, the plan's own speech-to-text gives one unlabelled segment, so the notes still get written."""
     t0 = time.monotonic()
     try:
-        mp3 = to_mp3(ogg)  # the key market prices WAV and MP3 only
+        mp3 = await to_mp3(ogg)  # the key market prices WAV and MP3 only
         b = "utter" + secrets.token_hex(8)
         fields = {"model_id": SCRIBE_MODEL, "diarize": "true" if diarize else "false", "tag_audio_events": "false",
                   "timestamps_granularity": "word"}
@@ -527,14 +545,12 @@ def meeting_segments(ogg: bytes, language: str, diarize: bool, stt_route: str, s
                         for k, v in fields.items())
         body += (f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"track.mp3\"\r\n"
                  f"Content-Type: audio/mpeg\r\n\r\n").encode() + mp3 + f"\r\n--{b}--\r\n".encode()
-        c = http.client.HTTPSConnection("api.surplusintelligence.ai", timeout=MEETING_STT_TIMEOUT_S)  # its own: we need the headers
-        c.request("POST", "/v1/resources/elevenlabs/v1/speech-to-text", body,
-                  {"xi-api-key": SURPLUS_KEY, "Content-Type": f"multipart/form-data; boundary={b}"})
-        r = c.getresponse()
-        data, cost_micro = r.read(), int(r.getheader("x-si-buyer-cost-micro") or 0)
-        c.close()
-        if r.status != 200:
-            raise RuntimeError(f"HTTP {r.status}: {data[:150]!r}")
+        status, data, headers = await call_response(
+            "api.surplusintelligence.ai", "POST", "/v1/resources/elevenlabs/v1/speech-to-text", body,
+            {"xi-api-key": SURPLUS_KEY, "Content-Type": f"multipart/form-data; boundary={b}"}, MEETING_STT_TIMEOUT_S)
+        cost_micro = int(headers.get("x-si-buyer-cost-micro") or 0)
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}: {data[:150]!r}")
         reply = json.loads(data)
         charge(cost_micro / 1_000_000, "other")  # exactly what Surplus billed
         log_call("stt", SCRIBE_MODEL + ("+diarize" if diarize else ""), "surplus", t0, 200, cost_micro=cost_micro)
@@ -553,11 +569,11 @@ def meeting_segments(ogg: bytes, language: str, diarize: bool, stt_route: str, s
     except Exception as exc:
         print(time.strftime("%H:%M:%S"), f"meeting stt via surplus failed ({str(exc)[:150]}); using {stt_route}", flush=True)
         log_call("stt", SCRIBE_MODEL, "surplus", t0, 0, error=str(exc))
-        text = transcribe(ogg, language, stt_route, "ogg", stt_model, stt_provider)
+        text = await transcribe(ogg, language, stt_route, "ogg", stt_model, stt_provider)
         return [{"speaker": None, "start": 0.0, "end": accounts.audio_seconds(ogg, "ogg"), "text": text}] if text else []
 
 
-def meeting_notes(transcript: str, language: str) -> tuple:
+async def meeting_notes(transcript: str, language: str) -> tuple:
     """A meeting's transcript -> (Markdown notes, the model that wrote them): NOTES_MODEL through Surplus, else
     NOTES_FALLBACK_MODEL on OpenRouter."""
     if not transcript.strip():
@@ -566,7 +582,7 @@ def meeting_notes(transcript: str, language: str) -> tuple:
     t0 = time.monotonic()
     try:
         body = json.dumps({"model": NOTES_MODEL, "temperature": 0.2, "max_tokens": 6000, "messages": msgs}).encode()
-        status, data = call("api.surplusintelligence.ai", "POST", "/v1/chat/completions", body,
+        status, data = await call("api.surplusintelligence.ai", "POST", "/v1/chat/completions", body,
                             {"Authorization": f"Bearer {SURPLUS_KEY}", "Content-Type": "application/json"}, 180)
         if status != 200:
             raise RuntimeError(f"HTTP {status}: {data[:150]!r}")
@@ -585,7 +601,7 @@ def meeting_notes(transcript: str, language: str) -> tuple:
     t0 = time.monotonic()
     body = json.dumps({"model": NOTES_FALLBACK_MODEL, "temperature": 0.2, "max_tokens": 6000,
                        "reasoning": {"effort": "medium"}, "provider": {"order": ["cerebras"]}, "messages": msgs}).encode()
-    status, data = call("openrouter.ai", "POST", "/api/v1/chat/completions", body,
+    status, data = await call("openrouter.ai", "POST", "/api/v1/chat/completions", body,
                         {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, 180)
     if status != 200:
         log_call("meeting_notes", NOTES_FALLBACK_MODEL, "openrouter", t0, status, error=data[:300].decode(errors="replace"))
@@ -594,9 +610,6 @@ def meeting_notes(transcript: str, language: str) -> tuple:
     cost = charge((reply.get("usage") or {}).get("cost"), "other")
     log_call("meeting_notes", NOTES_FALLBACK_MODEL, "openrouter", t0, status, reply, cost_micro=cost)
     return (reply["choices"][0]["message"]["content"] or "").strip(), NOTES_FALLBACK_MODEL
-
-
-_racers = ThreadPoolExecutor(max_workers=8)  # the loser keeps running to its timeout, then hands its socket back
 
 
 # (name, host, path, key, extra body fields) per side of a race
@@ -616,12 +629,12 @@ def openrouter_racers() -> tuple:
                  for model, provider in (accounts.cleanup_models() or DEFAULT_CLEANUP_MODELS))
 
 
-def _ask(part: str, name: str, race: dict, host: str, path: str, key: str, extra: dict, msgs: list, words: int) -> str:
+async def _ask(part: str, name: str, race: dict, host: str, path: str, key: str, extra: dict, msgs: list, words: int) -> str:
     model, provider = extra.get("model", ""), (extra.get("provider") or {}).get("only", [name])[0]
     body = json.dumps({"temperature": 0, "max_tokens": 2 * words + 512, "messages": msgs, **extra}).encode()
     t0 = time.monotonic()
     try:
-        status, data = call(host, "POST", path, body,
+        status, data = await call(host, "POST", path, body,
                             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, CLEANUP_TIMEOUT_S)
     except Exception as exc:  # timed out or the connection failed
         log_call(part, model, provider, t0, 0, error=str(exc), won=False)
@@ -640,20 +653,19 @@ def _ask(part: str, name: str, race: dict, host: str, path: str, key: str, extra
     return out.replace("\u2011", "-")  # gpt-oss writes non-breaking hyphens ("pre\u2011Vercel"); type a plain one
 
 
-def _race(msgs: list, words: int, racers: tuple, first_slot: int = 1) -> str:
-    """The first good answer of the racers; first_slot numbers them for billing (slot 2 alone stays cleanup_model2)."""
-    race = {}  # the first racer to answer well claims "winner" here, for the call log
-    jobs = {_racers.submit(contextvars.copy_context().run, _ask, f"cleanup_model{i}", name, race, host, path, key, extra,
-                           msgs, words): name
-            for i, (name, host, path, key, extra) in enumerate(racers, first_slot)}  # billed by slot: a model swap keeps columns
+async def _race(msgs: list, words: int, racers: tuple, first_slot: int = 1) -> str:
+    """Return the first good answer. Losers finish asynchronously so billing remains complete."""
+    race = {}
+    jobs = {provider_task(_ask(f"cleanup_model{i}", name, race, host, path, key, extra, msgs, words)): name
+            for i, (name, host, path, key, extra) in enumerate(racers, first_slot)}
     pending, errors = set(jobs), []
     while pending:
-        done, pending = wait(pending, return_when=FIRST_COMPLETED)
-        for f in done:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
             try:
-                return f.result()
+                return task.result()
             except Exception as exc:
-                errors.append(f"{jobs[f]} {str(exc)[:100]}")
+                errors.append(f"{jobs[task]} {str(exc)[:100]}")
     raise RuntimeError("both failed: " + "; ".join(errors))
 
 
@@ -664,7 +676,7 @@ INTERPRET_VOICES = {"them": os.environ.get("INTERPRET_VOICE_THEM", "EXAVITQu4vr4
 INTERPRET_RATE = 24000  # the voice comes back as raw 16-bit mono PCM at this rate
 
 
-def hear(ogg: bytes) -> tuple:
+async def hear(ogg: bytes) -> tuple:
     """A sentence -> (its text, its language as Whisper names it: "chinese", "english", ...). Whisper's own signs of
     nothing said (silence, a cough) give ("", "")."""
     t0 = time.monotonic()
@@ -674,7 +686,7 @@ def hear(ogg: bytes) -> tuple:
                     for k, v in fields.items())
     body += (f"--{g}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"s.ogg\"\r\n"
              f"Content-Type: audio/ogg\r\n\r\n").encode() + ogg + f"\r\n--{g}--\r\n".encode()
-    status, data = call("api.groq.com", "POST", "/openai/v1/audio/transcriptions", body,
+    status, data = await call("api.groq.com", "POST", "/openai/v1/audio/transcriptions", body,
                         {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": f"multipart/form-data; boundary={g}"})
     if status != 200:
         log_call("interpret_stt", GROQ_STT_MODEL, "groq", t0, status, error=data[:300].decode(errors="replace"))
@@ -687,34 +699,28 @@ def hear(ogg: bytes) -> tuple:
     return reply.get("text", "").strip(), (reply.get("language") or "").lower()
 
 
-def translate(text: str, to: str) -> str:
+async def translate(text: str, to: str) -> str:
     msgs = [{"role": "system", "content": f"You are a live interpreter. Translate the user's message into {to}. Reply "
                                           f"with the translation only: no notes, no quotes. Keep names as they are. If "
                                           f"it is already in {to}, reply with it unchanged."},
             {"role": "user", "content": text}]
-    return _race(msgs, len(text.split()) * 3, DIRECT_RACERS)
+    return await _race(msgs, len(text.split()) * 3, DIRECT_RACERS)
 
 
-def speak(text: str, lane: str) -> bytes:
+async def speak(text: str, lane: str) -> bytes:
     """ElevenLabs Flash through the Surplus key market -> raw PCM at INTERPRET_RATE."""
     t0 = time.monotonic()
-    c = http.client.HTTPSConnection("api.surplusintelligence.ai", timeout=TIMEOUT_S)  # its own: we need the headers
-    try:
-        # the /stream route: its first audio comes back in ~0.55 s every time, the plain one swung 0.45-1.7 s (2026-11-24)
-        c.request("POST", f"/v1/resources/elevenlabs/v1/text-to-speech/{INTERPRET_VOICES[lane]}/stream"
-                          f"?output_format=pcm_{INTERPRET_RATE}",
-                  json.dumps({"text": text, "model_id": INTERPRET_TTS_MODEL}).encode(),
-                  {"xi-api-key": SURPLUS_KEY, "Content-Type": "application/json"})
-        r = c.getresponse()
-        data = r.read()
-        cost = int(r.getheader("x-si-buyer-cost-micro") or 0)
-    finally:
-        c.close()
-    if r.status != 200:
-        log_call("interpret_tts", INTERPRET_TTS_MODEL, "surplus", t0, r.status, error=data[:300].decode(errors="replace"))
-        raise RuntimeError(f"tts HTTP {r.status}")
+    status, data, headers = await call_response(
+        "api.surplusintelligence.ai", "POST",
+        f"/v1/resources/elevenlabs/v1/text-to-speech/{INTERPRET_VOICES[lane]}/stream?output_format=pcm_{INTERPRET_RATE}",
+        json.dumps({"text": text, "model_id": INTERPRET_TTS_MODEL}).encode(),
+        {"xi-api-key": SURPLUS_KEY, "Content-Type": "application/json"})
+    cost = int(headers.get("x-si-buyer-cost-micro") or 0)
+    if status != 200:
+        log_call("interpret_tts", INTERPRET_TTS_MODEL, "surplus", t0, status, error=data[:300].decode(errors="replace"))
+        raise RuntimeError(f"tts HTTP {status}")
     charge(cost / 1_000_000, "other")
-    log_call("interpret_tts", INTERPRET_TTS_MODEL, "surplus", t0, r.status, cost_micro=cost)
+    log_call("interpret_tts", INTERPRET_TTS_MODEL, "surplus", t0, status, cost_micro=cost)
     return data
 
 
@@ -722,29 +728,29 @@ def speak(text: str, lane: str) -> bytes:
 FILLERS = {"you", "uh", "um", "uh-huh", "mm", "mhm", "hmm", "ah", "oh", "thank you", "thanks for watching", "bye"}
 
 
-def peek(ogg: bytes, to: str) -> dict:
+async def peek(ogg: bytes, to: str) -> dict:
     """The sentence so far, while it is still being said: its words and their translation, nothing spoken."""
-    heard, language = hear(ogg)
+    heard, language = await hear(ogg)
     if not heard or re.sub(r"[^\w\s'-]", "", heard).strip().lower() in FILLERS:
         return {"heard": "", "text": ""}
     if language == to.lower():
         return {"heard": heard, "text": heard, "same": True}
-    return {"heard": heard, "text": translate(heard, to)}
+    return {"heard": heard, "text": await translate(heard, to)}
 
 
-def interpret(ogg: bytes, to: str, lane: str) -> tuple:
+async def interpret(ogg: bytes, to: str, lane: str) -> tuple:
     """-> (reply for the app, the translated voice as PCM or b""). Already in the language wanted ("same"): nothing is
     translated or spoken; the app shows it and, for your own voice, sends your words as you said them."""
     t = time.monotonic()
-    heard, language = hear(ogg)
+    heard, language = await hear(ogg)
     if not heard or re.sub(r"[^\w\s'-]", "", heard).strip().lower() in FILLERS:
         return {"heard": "", "language": "", "text": ""}, b""
     if language == to.lower():
         return {"heard": heard, "language": language, "text": heard, "same": True}, b""
     t_stt = time.monotonic()
-    text = translate(heard, to)
+    text = await translate(heard, to)
     t_tr = time.monotonic()
-    pcm = speak(text, lane) if text else b""
+    pcm = await speak(text, lane) if text else b""
     print(time.strftime("%H:%M:%S"), f"interpret {lane}: {language} -> {to}: stt {(t_stt - t) * 1000:.0f} ms, "
           f"translate {(t_tr - t_stt) * 1000:.0f} ms, voice {(time.monotonic() - t_tr) * 1000:.0f} ms", flush=True)
     return {"heard": heard, "language": language, "text": text, "rate": INTERPRET_RATE}, pcm
@@ -860,9 +866,9 @@ class Handler(BaseHTTPRequestHandler):
         stt_route, stt_model, cleaner, stt_provider = routes_for(user, q)
         t0 = time.monotonic()
         try:
-            raw = transcribe(mp3, language, stt_route, "mp3", stt_model, stt_provider)
+            raw = sync_provider(transcribe(mp3, language, stt_route, "mp3", stt_model, stt_provider))
             t1 = time.monotonic()
-            text = "" if unclear(raw) else clean(raw, cleaner) if raw else ""
+            text = "" if unclear(raw) else sync_provider(clean(raw, cleaner)) if raw else ""
             t2 = time.monotonic()
         except Exception as exc:
             self.log_message("dictate failed: %s", str(exc)[:200])
@@ -892,33 +898,26 @@ DRAINING = threading.Event()  # set on SIGTERM: take no new dictations, finish t
 DRAIN_S = 30  # longest a dictation in flight may hold up a stop (a long one: upload, STT, cleanup)
 
 
-def keep_warm() -> None:
-    """Keep POOL_SIZE fresh, already-connected sockets per provider, so a request never waits for a handshake."""
+async def keep_warm() -> None:
+    """Warm reusable TLS connections without occupying worker threads or sending credentials."""
+    async def warm(host):
+        try:
+            async with _http.head(f"https://{host}/", allow_redirects=False,
+                                  timeout=aiohttp.ClientTimeout(total=5)) as response:
+                await response.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass  # an unavailable provider does not prevent its fallback from serving
     while True:
-        for host in HOSTS:
-            with _lock:
-                now = time.monotonic()
-                stale = [c for c, opened in _pool[host] if now - opened >= FRESH_S]
-                _pool[host] = [(c, opened) for c, opened in _pool[host] if now - opened < FRESH_S]
-                missing = POOL_SIZE - len(_pool[host])
-            for c in stale:
-                c.close()
-            for _ in range(max(0, missing)):
-                try:
-                    pair = _open(host)
-                    with _lock:
-                        _pool[host].append(pair)
-                except OSError:
-                    pass
-        READY.set()  # one full pass done (a provider that is down does not hold up readiness)
-        time.sleep(5)
+        await asyncio.gather(*(warm(host) for host in HOSTS for _ in range(2)))
+        READY.set()
+        await asyncio.sleep(20)
 
 
-def pipeline(audio: bytes, fmt: str, language: str, stt_route: str, cleaner: str) -> dict:
+async def pipeline(audio: bytes, fmt: str, language: str, stt_route: str, cleaner: str) -> dict:
     t0 = time.monotonic()
-    raw = transcribe(audio, language, stt_route, fmt)
+    raw = await transcribe(audio, language, stt_route, fmt)
     t1 = time.monotonic()
-    text = clean(raw, cleaner) if raw and cleaner != "none" else raw
+    text = await clean(raw, cleaner) if raw and cleaner != "none" else raw
     t2 = time.monotonic()
     return {"text": text or raw, "raw": raw, "stt_ms": round((t1 - t0) * 1000), "cleanup_ms": round((t2 - t1) * 1000),
             "total_ms": round((t2 - t0) * 1000)}
@@ -933,21 +932,28 @@ async def finish_stream(ws, audio: bytes, language: str, stt_route: str, cleaner
                         stt_model: str = "", stt_provider: str = "") -> dict:
     """Scribe on the audio; meanwhile take the app's live transcript (if it sends one) and clean that early."""
     t0 = time.monotonic()
-    stt = asyncio.ensure_future(asyncio.to_thread(transcribe, audio, language, stt_route, "ogg", stt_model, stt_provider))
+    stt = provider_task(transcribe(audio, language, stt_route, "ogg", stt_model, stt_provider))
     early, live_text = None, ""
-    while not stt.done():
-        recv = asyncio.ensure_future(ws.recv())
-        done, _ = await asyncio.wait({stt, recv}, return_when=asyncio.FIRST_COMPLETED)
-        if recv in done:
-            try:
-                msg = json.loads(recv.result())
-                live_text = (msg.get("live") or "").strip()
-                if live_text and early is None and cleaner != "none":
-                    early = asyncio.ensure_future(asyncio.to_thread(clean, live_text, cleaner, roman))
-            except (ValueError, AttributeError):
-                pass
-        else:
+    recv = None
+    try:
+        while not stt.done():
+            recv = asyncio.ensure_future(ws.recv())
+            done, _ = await asyncio.wait({stt, recv}, return_when=asyncio.FIRST_COMPLETED)
+            if recv in done:
+                try:
+                    msg = json.loads(recv.result())
+                    live_text = (msg.get("live") or "").strip()
+                    if live_text and early is None and cleaner != "none":
+                        early = provider_task(clean(live_text, cleaner, roman))
+                except (ValueError, AttributeError):
+                    pass
+            else:
+                recv.cancel()
+                await asyncio.gather(recv, return_exceptions=True)
+    finally:
+        if recv is not None and not recv.done():
             recv.cancel()
+            await asyncio.gather(recv, return_exceptions=True)
     raw = stt.result()
     t1 = time.monotonic()
     conf = getattr(raw, "confidence", None)
@@ -961,7 +967,7 @@ async def finish_stream(ws, audio: bytes, language: str, stt_route: str, cleaner
     elif head_start:
         text = await early
     else:
-        text = await asyncio.to_thread(clean, raw, cleaner, roman) if raw else ""
+        text = await clean(raw, cleaner, roman) if raw else ""
     t2 = time.monotonic()
     return {"text": text or raw, "raw": raw, "stt_ms": round((t1 - t0) * 1000), "cleanup_ms": round((t2 - t1) * 1000),
             "total_ms": round((t2 - t0) * 1000), "head_start": head_start, "confidence": conf}
@@ -1015,7 +1021,7 @@ async def stream_handler(ws, path=None):
                     try:
                         if accounts.blocked(user) or accounts.over_limit(user):
                             raise RuntimeError("not allowed")  # the next "end" tells them why
-                        reply = await asyncio.to_thread(peek, bytes(audio), to)
+                        reply = await peek(bytes(audio), to)
                     except Exception as exc:
                         print(time.strftime("%H:%M:%S"), "peek failed:", str(exc)[:200], flush=True)
                         reply = {"error": "peek failed"}
@@ -1028,7 +1034,7 @@ async def stream_handler(ws, path=None):
                         return
                     start_dictation(user)
                     try:
-                        reply, pcm = await asyncio.to_thread(interpret, bytes(audio), to, lane)
+                        reply, pcm = await interpret(bytes(audio), to, lane)
                     except Exception as exc:
                         print(time.strftime("%H:%M:%S"), "interpret failed:", str(exc)[:200], flush=True)
                         reply, pcm = {"error": "interpret failed"}, b""
@@ -1051,7 +1057,7 @@ async def stream_handler(ws, path=None):
             start_dictation(user)
             _bill.set(lambda part, micro: accounts.add_cost(user, "other", micro))  # meeting costs: usage other_micro
             t = time.monotonic()
-            notes, model = await asyncio.to_thread(meeting_notes, transcript, language)
+            notes, model = await meeting_notes(transcript, language)
             meeting_id = None
             if transcript.strip():  # kept for the user (public.meetings); a failed save never costs them their notes
                 try:
@@ -1092,14 +1098,14 @@ async def stream_handler(ws, path=None):
                 if notice:
                     await ws.send(json.dumps({"text": "", "raw": "", "error": "daily limit reached", "notice": notice}))
                     return
-                did = start_dictation(user)  # the threads below inherit its bill and call-log tag
+                did = start_dictation(user)  # async tasks inherit its bill and call-log tag
                 script = "roman" if roman else "devanagari"
                 if mode == "meeting":  # a meeting track -> timed segments; meeting audio is never saved to disk
                     _bill.set(lambda part, micro: accounts.add_cost(user, "other", micro))
                     t = time.monotonic()
                     diarize = q.get("diarize", ["0"])[0] == "1"
                     try:
-                        segs = await asyncio.to_thread(meeting_segments, bytes(audio), language, diarize, stt_route,
+                        segs = await meeting_segments(bytes(audio), language, diarize, stt_route,
                                                        stt_model, stt_provider)
                     except Exception as exc:
                         log_dictation(did, user, bytes(audio), "ogg", language, script, stt_route, "meeting", error=str(exc))
@@ -1150,7 +1156,7 @@ async def ws_health(path, headers):
     return None
 
 
-async def serve_ws(http_server):
+async def _serve_ws(http_server):
     import signal, websockets
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
@@ -1173,8 +1179,32 @@ async def serve_ws(http_server):
           f"in-flight dictations, {len(_busy)} still open", flush=True)
 
 
+async def serve_ws(http_server):
+    global _http, _provider_loop
+    _provider_loop = asyncio.get_running_loop()
+    connector = aiohttp.TCPConnector(limit=HTTP_CONNECTIONS, limit_per_host=HTTP_CONNECTIONS_PER_HOST,
+                                     keepalive_timeout=45, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
+        _http = session
+        warmer = asyncio.create_task(keep_warm())
+        try:
+            await _serve_ws(http_server)
+        finally:
+            READY.clear()
+            warmer.cancel()
+            await asyncio.gather(warmer, return_exceptions=True)
+            # A losing paid call may outlive its dictation: let it report usage before closing HTTP.
+            tasks = list(_provider_tasks)
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=CLEANUP_TIMEOUT_S * 2 + 1)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            _http = None
+    _provider_loop = None
+
+
 if __name__ == "__main__":
-    threading.Thread(target=keep_warm, daemon=True).start()
     accounts.start()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

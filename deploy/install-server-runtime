@@ -1,0 +1,15 @@
+#!/bin/bash
+# One-time async HTTP runtime setup, from the reviewed Utter checkout on the VPS.
+# Prepare BOTH slots before updating the unit so rollback to the old code still works.
+# This reloads unit definitions but does not restart either serving instance.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+[ "$(id -u)" = 0 ] || { echo 'Run as root on the Utter VPS' >&2; exit 1; }
+for slot in a b; do
+    python3 -m venv "/opt/utter-server/$slot/.venv"
+    "/opt/utter-server/$slot/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$ROOT/server/requirements.txt"
+done
+install -m 644 "$ROOT/deploy/utter-server@.service" /etc/systemd/system/utter-server@.service
+install -m 755 "$ROOT/deploy/utter-autodeploy" /usr/local/bin/utter-autodeploy
+systemctl daemon-reload
+echo 'Async runtime prepared; normal GitHub deployment can now roll out the server change.'

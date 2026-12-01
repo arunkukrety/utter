@@ -38,6 +38,19 @@ def ease_out(t: float) -> float:
 
 
 # ---- the pill -------------------------------------------------------------------------------------------------------
+RED, AMBER, GREY, WHITE = QColor(240, 69, 69), QColor(251, 191, 36), QColor(161, 161, 171), QColor(244, 244, 245)
+PILL_BG = QColor(24, 24, 27, 238)
+INDICATOR = {"listen": METER_W, "wait": 26, "message": 10, "reconnect": 10}  # width of what sits left of the text
+
+
+def wave_dots(p: QPainter, x: float, cy: float, since: float) -> None:
+    """Three dots rising one after another: the 'working on it' sign in both pills."""
+    for i in range(3):
+        lift = max(0.0, math.sin(since * 6.0 - i * 0.7))
+        p.setBrush(QColor(245, 245, 245, int(255 * (0.45 + 0.55 * lift))))
+        p.drawEllipse(QPointF(x + 4 + i * 9, cy - 4 * lift + 1), 2.6, 2.6)
+
+
 class Pill(QWidget):
     line = Signal(str)
 
@@ -54,6 +67,7 @@ class Pill(QWidget):
         self.note = ""
         self.history, self.bars = [], [0.0] * BARS
         self.start, self.closing, self.processing, self.message = 0.0, None, None, False
+        self.reconnecting = False
         self.timer = QTimer(self, interval=16, timeout=self.tick)  # ~60 fps, only while visible
         self.message_timer = QTimer(self, singleShot=True, timeout=self.end_message)
         self.line.connect(self.handle)  # emitted from the engine's thread, run on this one
@@ -61,9 +75,16 @@ class Pill(QWidget):
     def visible(self) -> bool:
         return self.timer.isActive()
 
+    def mode(self) -> str:
+        if self.message:
+            return "message"
+        if self.reconnecting:
+            return "reconnect"
+        return "wait" if self.processing is not None else "listen"
+
     def fit(self) -> None:
-        w = PAD_X * 2 + METER_W + (GAP + QFontMetrics(self.font_).horizontalAdvance(self.note) if self.note else 0)
-        self.resize(w, METER_H + PAD_Y * 2)
+        text = (8 + QFontMetrics(self.font_).horizontalAdvance(self.note)) if self.note else 0
+        self.resize(PAD_X * 2 + INDICATOR[self.mode()] + text, METER_H + PAD_Y * 2)
 
     def place(self, offset: float) -> None:
         area = QGuiApplication.primaryScreen().availableGeometry()
@@ -74,36 +95,37 @@ class Pill(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(24, 24, 27, 235))
+        p.setBrush(PILL_BG)
         r = self.height() / 2
         p.drawRoundedRect(QRectF(self.rect()), r, r)
         p.translate(PAD_X, PAD_Y)
-        if self.message:  # a short notice ("Didn't catch that"): a calm grey dot beside the text
-            self.dot(p, QColor(161, 161, 171, 230))
-        elif self.processing is not None:  # waiting for the final text: grey dot and three dots rising in a wave
-            self.dot(p, QColor(161, 161, 171, 230))
-            since = time.monotonic() - self.processing
-            for i in range(3):
-                lift = max(0.0, math.sin(since * 6.0 - i * 0.7))  # each dot rises then rests, one after another
-                p.setBrush(QColor(245, 245, 245, int(255 * (0.45 + 0.55 * lift))))
-                p.drawEllipse(QPointF(22 + i * 9, 13 - 4 * lift), 2.4, 2.4)
+        cy = METER_H / 2
+        mode = self.mode()
+        if mode == "message":  # a short notice ("Didn't catch that"): a calm grey dot, the text right beside it
+            self.dot(p, GREY)
+        elif mode == "reconnect":  # connection lost: an amber dot breathing while it is rebuilt
+            amber = QColor(AMBER)
+            amber.setAlpha(int(255 * (0.55 + 0.45 * math.sin(time.monotonic() * 4))))
+            self.dot(p, amber)
+        elif mode == "wait":  # stopped listening, waiting for the final text: only the three rising dots
+            wave_dots(p, 0, cy, time.monotonic() - self.processing)
         else:
-            self.dot(p, QColor(240, 69, 69))  # steady red recording dot
+            self.dot(p, RED)  # steady red recording dot, as in the logo
             # level bars: the middle bar is your voice right now, the outer ones a moment ago, so speech ripples
             # outward and silence lies flat. Nothing here moves unless the mic hears something.
-            p.setBrush(QColor(245, 245, 245, 230))
+            p.setBrush(QColor(245, 245, 245, 235))
             for i, h in enumerate(self.bars):
-                height = 3 + 16 * h
-                p.drawRoundedRect(QRectF(18 + i * 6, 11 - height / 2, 2.5, height), 1.25, 1.25)
+                height = 4 + 16 * h
+                p.drawRoundedRect(QRectF(18 + i * 6, cy - height / 2, 3, height), 1.5, 1.5)
         if self.note:
-            p.setPen(QColor("#f4f4f5"))
+            p.setPen(WHITE)
             p.setFont(self.font_)
-            p.drawText(QRectF(METER_W + GAP, 0, self.width(), METER_H), Qt.AlignVCenter | Qt.AlignLeft, self.note)
+            p.drawText(QRectF(INDICATOR[mode] + 8, 0, self.width(), METER_H), Qt.AlignVCenter | Qt.AlignLeft, self.note)
 
     @staticmethod
     def dot(p: QPainter, color: QColor) -> None:
         p.setBrush(color)
-        p.drawEllipse(QPointF(7, 11), 4.5, 4.5)
+        p.drawEllipse(QPointF(5, METER_H / 2), 4.5, 4.5)
 
     def tick(self) -> None:
         now = time.monotonic()
@@ -128,6 +150,7 @@ class Pill(QWidget):
     def show_pill(self) -> None:
         self.history, self.bars = [], [0.0] * BARS
         self.start, self.closing, self.processing, self.message = time.monotonic(), None, None, False
+        self.reconnecting = False
         self.note = ""
         self.fit()
         self.setWindowOpacity(0)
@@ -151,19 +174,20 @@ class Pill(QWidget):
         elif line.startswith("M "):  # a notice: shown for MESSAGE_S seconds, then the pill fades out by itself
             if not self.visible() or self.closing is not None:
                 self.show_pill()  # the pill may already be gone (live mode hides it on the stop press)
-            self.processing, self.message = None, True
+            self.processing, self.message, self.reconnecting = None, True, False
             self.set_note(line[2:])
             self.message_timer.start(int(MESSAGE_S * 1000))
-        elif line == "R":  # connection lost: loader plus "Reconnecting…" while it is rebuilt
+        elif line == "R":  # connection lost: amber dot plus "Reconnecting…" while it is rebuilt
             if self.visible() and self.closing is None:
-                self.processing = time.monotonic()
+                self.processing, self.reconnecting = time.monotonic(), True
                 self.set_note("Reconnecting…")
         elif line == "A":  # reconnected: back to the listening bars
-            self.processing = None
+            self.processing, self.reconnecting = None, False
             self.set_note("")
         elif line == "P":  # stopped listening, waiting for the final text
             if self.visible() and self.closing is None:
                 self.processing = time.monotonic()
+                self.fit()
         elif line == "H":
             if self.visible() and self.closing is None:
                 self.closing = time.monotonic()
@@ -176,16 +200,18 @@ class Pill(QWidget):
 
 # ---- the meeting pill -----------------------------------------------------------------------------------------------
 EDGE = 2  # room for the border's antialiasing
-BUTTON = 22  # the pause and stop buttons
-WAVE = 22  # bars in the meeting pill's waveform
+BUTTON = 26  # the pause and stop buttons
+MINI = 22  # the minimize button
+WAVE = 18  # bars in the meeting pill's waveform
 VIOLET = QColor("#a78bfa")
 
 
 class MeetingPill(QWidget):
     """Shown for the whole of a meeting recording, just above where the dictation pill appears, in the same look: a
-    pulsing red dot, "Meeting · 12:34", a waveform of the meeting's sound (white bars when you talk, violet when the
-    others do; flat in silence) and pause and stop buttons. Paused, it greys and the clock stops; after the stop, three
-    dots ripple beside "Writing notes…". It rises and fades in, and sinks and fades out."""
+    pulsing red dot and the clock, a waveform of the meeting's sound (white bars when you talk, violet when the others
+    do; flat in silence), a pause button, a red stop button and a small minimize arrow. Paused, the dot turns into an
+    amber pause sign, the clock stops and the waveform greys; after the stop it shrinks to three rippling dots beside
+    "Writing notes…". It rises and fades in, and sinks and fades out."""
     state = Signal(str)  # "rec", "paused", "resumed", "writing", "done": from the meeting's thread, run on this one
 
     def __init__(self) -> None:
@@ -198,6 +224,7 @@ class MeetingPill(QWidget):
         self.setMouseTracking(True)
         self.font_ = QFont()
         self.font_.setPixelSize(13)
+        self.font_.setWeight(QFont.Medium)
         # set by the tray: pause/resume, stop (and write the notes), the live levels, and a hook its icon follows
         self.on_pause = self.on_stop = lambda: None
         self.hidden = False  # minimized to the tray for this meeting, or the pill is turned off in Settings
@@ -211,9 +238,23 @@ class MeetingPill(QWidget):
         self.next_bar = 0.0
         self.timer = QTimer(self, interval=16, timeout=self.tick)  # ~60 fps, only while shown
         self.state.connect(self.on_state)
-        self.text_w = QFontMetrics(self.font_).horizontalAdvance("Meeting · 0:00:00")
-        self.resize(EDGE * 2 + PAD_X + 14 + GAP + self.text_w + GAP + WAVE * 5 + GAP + BUTTON * 3 + 14 + PAD_X - 4,
-                    EDGE * 2 + METER_H + PAD_Y * 2)
+        metrics = QFontMetrics(self.font_)
+        self.clock_w = {False: metrics.horizontalAdvance("00:00"), True: metrics.horizontalAdvance("0:00:00")}
+        self.time_w = self.clock_w[False]  # room for the clock; grows once a meeting passes an hour
+        self.height_ = EDGE * 2 + METER_H + PAD_Y * 2
+        self.writing = (EDGE * 2 + PAD_X * 2 + 26 + 8 + metrics.horizontalAdvance("Writing notes…") + 2, self.height_)
+        self.resize(*self.full())
+
+    def full(self) -> tuple:
+        """The pill's size while recording or paused: dot, clock, waveform and the three buttons."""
+        return (EDGE * 2 + PAD_X + 10 + 8 + self.time_w + 12 + WAVE * 5 - 2 + 14
+                + BUTTON * 2 + 6 + 6 + MINI + PAD_X - 6, self.height_)
+
+    def fit_clock(self) -> None:
+        w = self.clock_w[len(self.clock()) > 5]
+        if w != self.time_w:
+            self.time_w = w
+            self.resize(*self.full())
 
     # ---- state ----
     def on_state(self, state: str) -> None:
@@ -222,6 +263,8 @@ class MeetingPill(QWidget):
             self.mode, self.closing = "rec", None
             self.started, self.paused_at, self.paused_for = now, None, 0.0
             self.wave = [(0.0, False)] * WAVE
+            self.time_w = self.clock_w[False]
+            self.resize(*self.full())
             self.hidden = read_settings().get("meeting_pill") is False
             if not self.hidden:
                 self.appear()
@@ -231,6 +274,10 @@ class MeetingPill(QWidget):
             if self.paused_at is not None:
                 self.paused_for += now - self.paused_at
             self.mode, self.paused_at = ("rec" if state == "resumed" else "writing"), None
+            if state == "writing":  # nothing to press any more: shrink to the dots and the words
+                self.hover = None
+                self.setCursor(Qt.ArrowCursor)
+                self.resize(*self.writing)
         else:  # done: sink and fade out
             self.closing = now
             self.hidden = False
@@ -260,15 +307,15 @@ class MeetingPill(QWidget):
     # ---- buttons ----
     def buttons(self) -> dict:
         box = QRectF(self.rect()).adjusted(EDGE, EDGE, -EDGE, -EDGE)
-        y, right = box.center().y() - BUTTON / 2, box.right() - PAD_X + 4
-        return {"min": QRectF(right - BUTTON, y, BUTTON, BUTTON),
-                "stop": QRectF(right - BUTTON * 2 - 6, y, BUTTON, BUTTON),
-                "pause": QRectF(right - BUTTON * 3 - 12, y, BUTTON, BUTTON)}
+        cy, right = box.center().y(), box.right() - PAD_X + 6
+        mini = QRectF(right - MINI, cy - MINI / 2, MINI, MINI)
+        stop = QRectF(mini.x() - 6 - BUTTON, cy - BUTTON / 2, BUTTON, BUTTON)
+        return {"min": mini, "stop": stop, "pause": QRectF(stop.x() - 6 - BUTTON, cy - BUTTON / 2, BUTTON, BUTTON)}
 
     def hit(self, pos):
         if self.mode == "writing" or self.closing is not None:
             return None
-        return next((name for name, r in self.buttons().items() if r.adjusted(-3, -3, 3, 3).contains(pos)), None)
+        return next((name for name, r in self.buttons().items() if r.adjusted(-2, -2, 2, 2).contains(pos)), None)
 
     def mouseMoveEvent(self, event) -> None:
         self.hover = self.hit(event.position())
@@ -298,10 +345,12 @@ class MeetingPill(QWidget):
         now = time.monotonic()
         for track, level in self.levels.items():  # ease toward the live level so 20 updates/s look smooth
             self.smooth[track] += ((level if self.mode == "rec" else 0.0) - self.smooth[track]) * 0.35
-        if now >= self.next_bar:  # a new bar 25 times a second; the louder side decides its colour
-            self.next_bar = now + 0.04
+        if now >= self.next_bar:  # a new bar 20 times a second; the louder side decides its colour
+            self.next_bar = now + 0.05
             you, others = self.smooth["you"], self.smooth["others"]
             self.wave = self.wave[1:] + [(max(you, others), others > you)]
+        if self.mode in ("rec", "paused"):
+            self.fit_clock()  # widens once, the moment the clock reaches an hour
         if self.closing is None:
             t = min(1.0, (now - self.shown_at) * 1000 / IN_MS)
             self.setWindowOpacity(ease_out(t))
@@ -324,58 +373,63 @@ class MeetingPill(QWidget):
         box = QRectF(self.rect()).adjusted(EDGE, EDGE, -EDGE, -EDGE)
         r = box.height() / 2
         edge = QColor(VIOLET)
-        edge.setAlpha(40 if self.mode == "paused" else 95)
-        p.setPen(QPen(edge, 1))
-        p.setBrush(QColor(24, 24, 27, 240))
+        edge.setAlpha(45 if self.mode == "paused" else 110)  # the violet edge says "meeting", not dictation
+        p.setPen(QPen(edge, 1.2))
+        p.setBrush(QColor(24, 24, 27, 242))
         p.drawRoundedRect(box, r, r)
         p.setPen(Qt.NoPen)
-        x, y = box.x() + PAD_X, box.center().y()
-        if self.mode == "writing":  # three dots rising in a wave, as the dictation pill does while it waits
-            since = now - self.changed
-            for i in range(3):
-                lift = max(0.0, math.sin(since * 6.0 - i * 0.7))
-                p.setBrush(QColor(245, 245, 245, int(255 * (0.45 + 0.55 * lift))))
-                p.drawEllipse(QPointF(x + 2 + i * 8, y - 4 * lift + 1), 2.4, 2.4)
-            text = "Writing notes…"
-        else:
-            if self.mode == "paused":
-                p.setBrush(QColor(161, 161, 171))
-                text = f"Paused · {self.clock()}"
-            else:
-                p.setBrush(QColor(240, 69, 69, int(255 * (0.6 + 0.4 * math.sin(now * 3)))))
-                text = f"Meeting · {self.clock()}"
-            p.drawEllipse(QPointF(x + 5, y), 4.5, 4.5)
+        x, cy = box.x() + PAD_X, box.center().y()
         fade = min(1.0, 0.3 + (now - self.changed) * 4)  # new text fades in on a change
-        p.setPen(QColor(244, 244, 245, int(255 * fade)))
         p.setFont(self.font_)
-        tx = x + (30 if self.mode == "writing" else 14 + GAP)
-        p.drawText(QRectF(tx, box.y(), self.text_w + 40, box.height()), Qt.AlignVCenter | Qt.AlignLeft, text)
         if self.mode == "writing":
+            wave_dots(p, x - 2, cy, now - self.changed)
+            p.setPen(QColor(244, 244, 245, int(255 * fade)))
+            p.drawText(QRectF(x + 26 + 6, box.y(), box.width(), box.height()), Qt.AlignVCenter | Qt.AlignLeft,
+                       "Writing notes…")
             return
+        if self.mode == "paused":  # an amber pause sign where the dot was
+            p.setBrush(AMBER)
+            for dx in (1.5, 6):
+                p.drawRoundedRect(QRectF(x + dx, cy - 5, 2.6, 10), 1.2, 1.2)
+        else:
+            p.setBrush(QColor(240, 69, 69, int(255 * (0.6 + 0.4 * math.sin(now * 3)))))
+            p.drawEllipse(QPointF(x + 5, cy), 4.5, 4.5)
+        p.setPen(QColor(244, 244, 245, int(255 * fade)) if self.mode == "rec" else QColor(161, 161, 171))
+        p.drawText(QRectF(x + 18, box.y(), self.time_w + 4, box.height()), Qt.AlignVCenter | Qt.AlignLeft, self.clock())
         p.setPen(Qt.NoPen)
-        wx = x + 14 + GAP + self.text_w + GAP
+        wx = x + 18 + self.time_w + 12
         for i, (h, theirs) in enumerate(self.wave):  # newest on the right, older bars fading to the left
-            c = QColor(VIOLET if theirs else QColor(244, 244, 245))
-            if self.mode == "paused":
-                c = QColor(113, 113, 122)
-            c.setAlpha(90 + int(165 * i / (WAVE - 1)))
-            height = 3 + 17 * h
+            c = QColor(113, 113, 122) if self.mode == "paused" else QColor(VIOLET if theirs else WHITE)
+            c.setAlpha(80 + int(175 * i / (WAVE - 1)))
+            height = 3 + 17 * (h if self.mode == "rec" else min(h, 0.15))
             p.setBrush(c)
-            p.drawRoundedRect(QRectF(wx + i * 5, y - height / 2, 2.5, height), 1.25, 1.25)
-        for name, b in self.buttons().items():
-            p.setBrush(QColor(255, 255, 255, 48 if self.hover == name else 22))
-            p.drawEllipse(b)
-            p.setBrush(QColor(244, 244, 245))
-            c = b.center()
-            if name == "stop":
-                p.drawRoundedRect(QRectF(c.x() - 4, c.y() - 4, 8, 8), 1.5, 1.5)
-            elif name == "min":  # a bar low down: minimize to the tray
-                p.drawRoundedRect(QRectF(c.x() - 5, c.y() + 1.5, 10, 2.2), 1.1, 1.1)
-            elif self.mode == "paused":  # play: resume
-                p.drawPolygon([QPointF(c.x() - 3, c.y() - 5), QPointF(c.x() + 5, c.y()), QPointF(c.x() - 3, c.y() + 5)])
-            else:
-                for dx in (-3.5, 1):
-                    p.drawRoundedRect(QRectF(c.x() + dx, c.y() - 5, 2.5, 10), 1, 1)
+            p.drawRoundedRect(QRectF(wx + i * 5, cy - height / 2, 3, height), 1.5, 1.5)
+        b = self.buttons()
+        # pause / resume: a quiet round button
+        c = b["pause"].center()
+        p.setBrush(QColor(255, 255, 255, 50 if self.hover == "pause" else 26))
+        p.drawEllipse(b["pause"])
+        p.setBrush(WHITE)
+        if self.mode == "paused":
+            p.drawPolygon([QPointF(c.x() - 3, c.y() - 5), QPointF(c.x() + 5, c.y()), QPointF(c.x() - 3, c.y() + 5)])
+        else:
+            for dx in (-3.5, 1):
+                p.drawRoundedRect(QRectF(c.x() + dx, c.y() - 5, 2.5, 10), 1, 1)
+        # stop: red, so it is never mistaken for the others
+        c = b["stop"].center()
+        p.setBrush(QColor(239, 68, 68, 95 if self.hover == "stop" else 60))
+        p.drawEllipse(b["stop"])
+        p.setBrush(QColor(254, 202, 202))
+        p.drawRoundedRect(QRectF(c.x() - 4.5, c.y() - 4.5, 9, 9), 2, 2)
+        # minimize: just an arrow pointing down, a circle only under the pointer
+        c = b["min"].center()
+        if self.hover == "min":
+            p.setBrush(QColor(255, 255, 255, 36))
+            p.drawEllipse(b["min"])
+        p.setPen(QPen(QColor(161, 161, 171) if self.hover != "min" else WHITE, 1.8, Qt.SolidLine, Qt.RoundCap,
+                      Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolyline([QPointF(c.x() - 4, c.y() - 2), QPointF(c.x(), c.y() + 2), QPointF(c.x() + 4, c.y() - 2)])
 
 
 # ---- the interpreter's subtitles ------------------------------------------------------------------------------------

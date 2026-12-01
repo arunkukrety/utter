@@ -8,7 +8,7 @@ It never takes focus, or the pasted text would land in the pill instead of the a
 """
 import json, math, os, sys, threading, time, urllib.error, urllib.request
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication,
                            QIcon, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
@@ -430,89 +430,6 @@ class MeetingPill(QWidget):
                       Qt.RoundJoin))
         p.setBrush(Qt.NoBrush)
         p.drawPolyline([QPointF(c.x() - 4, c.y() - 2), QPointF(c.x(), c.y() + 2), QPointF(c.x() + 4, c.y() - 2)])
-
-
-# ---- the interpreter's subtitles ------------------------------------------------------------------------------------
-class Subtitles(QWidget):
-    """What the interpreter heard, near the bottom of the screen: their words in their language (small, grey) with the
-    English under it (large, white); your own lines smaller, in violet. The last two lines stay; the bar fades out
-    after a quiet spell and never takes a click (the pointer goes through it)."""
-    line = Signal(str, str, str, bool)  # lane, what was heard, the English ("" if already English), still being said
-    STAY_S, FADE_S, KEEP = 8.0, 0.6, 2
-
-    def __init__(self) -> None:
-        flags = (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-                 | Qt.WindowTransparentForInput)
-        if sys.platform.startswith("linux"):
-            flags |= Qt.X11BypassWindowManagerHint
-        super().__init__(None, flags)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.small, self.big = QFont(), QFont()
-        self.small.setPixelSize(13)
-        self.big.setPixelSize(18)
-        self.entries, self.last = [], 0.0
-        self.timer = QTimer(self, interval=33, timeout=self.tick)
-        self.line.connect(self.add)
-
-    def rows(self, e) -> list:
-        """[(font, colour, text)] for one entry."""
-        lane, heard, english, _draft = e
-        if lane == "me":
-            return [(self.small, QColor("#c4b5fd"), "You: " + (english or heard))]
-        if english:
-            return [(self.small, QColor(161, 161, 171), heard), (self.big, QColor("#f4f4f5"), english)]
-        return [(self.big, QColor("#f4f4f5"), heard)]
-
-    def add(self, lane: str, heard: str, english: str, draft: bool) -> None:
-        # a lane's draft is replaced by its next draft or by the sentence's final words, which then stay
-        self.entries = [e for e in self.entries if not (e[0] == lane and e[3])]
-        if heard:
-            self.entries = (self.entries + [(lane, heard, english, draft)])[-self.KEEP:]
-        if not self.entries:
-            return self.clear()
-        self.last = time.monotonic()
-        area = QGuiApplication.primaryScreen().availableGeometry()
-        w = min(820, int(area.width() * 0.7))
-        h = 24 + sum(QFontMetrics(f).boundingRect(0, 0, w - 40, 2000, Qt.TextWordWrap, t).height() + 4
-                     for e in self.entries for f, _c, t in self.rows(e)) + 8 * (len(self.entries) - 1)
-        self.resize(w, h)
-        self.move(area.x() + (area.width() - w) // 2, area.y() + area.height() - BOTTOM_GAP - 110 - h)
-        self.setWindowOpacity(1.0)
-        self.show()
-        self.timer.start()
-        self.update()
-
-    def tick(self) -> None:
-        quiet = time.monotonic() - self.last - self.STAY_S
-        if quiet > 0:
-            self.setWindowOpacity(max(0.0, 1 - quiet / self.FADE_S))
-            if quiet >= self.FADE_S:
-                self.timer.stop()
-                self.hide()
-                self.entries = []
-
-    def clear(self) -> None:
-        self.timer.stop()
-        self.hide()
-        self.entries = []
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(24, 24, 27, 225))
-        p.drawRoundedRect(QRectF(self.rect()), 14, 14)
-        y = 12
-        for i, e in enumerate(self.entries):
-            if i:
-                y += 8
-            for font, colour, text in self.rows(e):
-                p.setFont(font)
-                p.setPen(colour)
-                r = QFontMetrics(font).boundingRect(0, 0, self.width() - 40, 2000, Qt.TextWordWrap, text)
-                p.drawText(QRectF(20, y, self.width() - 40, r.height()), Qt.TextWordWrap | Qt.AlignHCenter, text)
-                y += r.height() + 4
 
 
 # ---- settings and keys on disk --------------------------------------------------------------------------------------
@@ -1006,12 +923,6 @@ class Window(QWidget):
         self.key_change = button("Change", on_click=self.toggle_capture)
         self.shortcut_row = Row("Shortcut", "Starts and stops a dictation", self.key_label, self.key_change)
         self.show_key()
-        needs = plat.HOLD_NOTE.split("Needs", 1)
-        hold = Row(f"Hold {plat.HOLD_KEY} to talk",
-                   f"Hold {plat.HOLD_KEY} by itself, speak, let go." + (f" Needs{needs[1]}" if len(needs) == 2 else ""),
-                   Toggle(cfg.get("hold_to_talk", True) is not False,
-                          lambda on: update_settings(hold_to_talk=on)))  # read at each press
-        hold.setToolTip(plat.HOLD_NOTE)
         self.mics = QComboBox()
         self.mics.setFixedWidth(210)
         self.mics.setCursor(Qt.PointingHandCursor)
@@ -1032,7 +943,7 @@ class Window(QWidget):
 
         language = Row("Language", "English + Hindi follows you between the two, mid-sentence.",
                        combo([("English", "en"), ("English + Hindi", "multi")], "multi" if multi else "en", on_language))
-        dictation = card(self.shortcut_row, hold, mic, language, script)
+        dictation = card(self.shortcut_row, mic, language, script)
         v.addWidget(section("Dictation"))
         v.addWidget(dictation)
 
@@ -1260,11 +1171,6 @@ class Window(QWidget):
 
 
 # ---- tray icon ------------------------------------------------------------------------------------------------------
-class Relay(QObject):
-    """Carries a call from any thread onto the UI thread."""
-    fired = Signal(bool)
-
-
 def meeting_icon(mode: str, frame: int) -> QIcon:
     """The tray icon during a meeting: a small pill like the meeting pill. Recording: a red dot that blinks; writing
     the notes: three dots lighting up in turn; paused: grey with a pause sign."""
@@ -1378,20 +1284,6 @@ def make_tray(window: Window) -> QSystemTrayIcon:
         menu.insertAction(menu.actions()[3], meeting)  # above Settings' separator, with the other actions
         menu.insertAction(menu.actions()[4], pause)
         menu.insertAction(menu.actions()[5], shown)
-        # the interpreter: its own item; on_state can come from any thread, so it hops to this one through a signal
-        from .interpret import INTERPRETER, cleanup
-        cleanup()  # a crash while it was on left the virtual mic behind: take it away, give the user's own back
-        interpreter = QAction("Start interpreter  (Alt+I)", menu)
-        relay = Relay(menu)
-        relay.fired.connect(lambda on: interpreter.setText(("Stop" if on else "Start") + " interpreter  (Alt+I)"))
-        subtitles = Subtitles()
-        INTERPRETER.on_line = subtitles.line.emit  # from the lanes' threads, shown on this one
-        relay.fired.connect(lambda on: None if on else subtitles.clear())
-        INTERPRETER.on_state = relay.fired.emit
-        interpreter.triggered.connect(INTERPRETER.toggle)
-        menu.insertAction(menu.actions()[6], interpreter)
-        tray._relay, tray._subtitles = relay, subtitles
-        tray.toggle_interpreter = INTERPRETER.toggle
         tray.toggle_meeting, tray.cancel_meeting, tray.pause_meeting = on_meeting, MEETING.cancel, MEETING.pause
         tray._meeting_pill = pill
     tray.setContextMenu(menu)

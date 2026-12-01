@@ -1,7 +1,7 @@
 """Everything that differs between Linux, macOS and Windows, behind one set of names.
 
 Each module provides: CONFIG, DATA, copy, paste, play, notify, list_mics, open_mic, start_keys,
-current_shortcut, set_shortcut, should_run, set_autostart, quit, PASTE_KEYS, HOLD_KEY, HOLD_NOTE.
+current_shortcut, set_shortcut, should_run, set_autostart, quit, PASTE_KEYS.
 Shortcuts are kept in one neutral form everywhere: "alt+d", "ctrl+shift+f5".
 """
 import os, sys

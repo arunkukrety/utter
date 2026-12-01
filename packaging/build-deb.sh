@@ -12,8 +12,6 @@ mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/lib" "$ROOT/usr/bin" "$ROOT/usr/lib/systemd/u
 
 cp -a dist/Utter "$ROOT/usr/lib/utter"
 install -m 755 bin/utter "$ROOT/usr/bin/utter"
-# hold-to-talk's optional root helper uses the system Python and its standard library only
-install -m 755 src/utter-hold.py install-hold.sh "$ROOT/usr/lib/utter/"
 sed 's|^ExecStart=.*|ExecStart=/usr/lib/utter/utter-app|' data/utter.service > "$ROOT/usr/lib/systemd/user/utter.service"
 chmod 644 "$ROOT/usr/lib/systemd/user/utter.service"
 install -m 644 data/utter.desktop "$ROOT/usr/share/applications/utter.desktop"
@@ -41,6 +39,13 @@ cat > "$ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
+  # hold-to-talk was removed: take away the root helper service older versions offered to install
+  if [ -f /etc/systemd/system/utter-hold.service ]; then
+    systemctl disable --now utter-hold.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/utter-hold.service /usr/local/lib/utter/utter-hold.py
+    rmdir /usr/local/lib/utter 2>/dev/null || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
   systemctl --global enable utter.service >/dev/null 2>&1 || true
   if [ -f /usr/lib/systemd/user/ydotool.service ]; then
     systemctl --global enable ydotool.service >/dev/null 2>&1 || true

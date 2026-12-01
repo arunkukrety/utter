@@ -1,6 +1,5 @@
-"""What macOS and Windows share: the mic through PortAudio (sounddevice), pasting through pynput, settings,
-and hold-to-talk (hold the hold key alone, speak, release) with the same rules as the Linux helper utter-hold.py."""
-import asyncio, json, os, threading, time
+"""What macOS and Windows share: the mic through PortAudio (sounddevice), pasting through pynput, and settings."""
+import asyncio, json, os, time
 
 RATE, BLOCK = 16000, 320  # 20 ms of 16-bit mono per read, as the core expects
 LOG = lambda m: print(f"{time.strftime('%H:%M:%S')} {m}", flush=True)
@@ -112,69 +111,3 @@ def press_paste(modifier) -> None:
     with kb.pressed(modifier):
         kb.press("v")
         kb.release("v")
-
-
-# ---- hold-to-talk --------------------------------------------------------------------------------------------------
-HOLD_S = 0.5
-
-
-def hold_seconds(config: str) -> float:
-    try:
-        return min(3.0, max(0.2, float(read_setting(config, "hold_seconds") or HOLD_S)))
-    except (TypeError, ValueError):
-        return HOLD_S
-
-
-class Hold:
-    """Hold the hold key alone for the hold time (Settings, default 0.5 s) to start, release to stop.
-      - held alone for the hold time    -> start
-      - released after it started       -> stop and paste
-      - any other key while it is held  -> before the start: nothing (Alt+Tab stays normal); after: cancel
-    Events Utter injected itself (its own Ctrl+V or typing) are ignored, like the Linux helper skips ydotool's keyboard."""
-
-    def __init__(self, config: str, on_press, on_cancel, on_start=None) -> None:
-        self.config, self.on_press, self.on_cancel, self.on_start = config, on_press, on_cancel, on_start
-        self.down_at, self.started, self.spoiled, self.timer = None, False, False, None
-        self.lock = threading.Lock()
-
-    def enabled(self) -> bool:
-        return read_setting(self.config, "hold_to_talk") is not False
-
-    def key_down(self) -> None:
-        with self.lock:
-            if self.down_at is not None:
-                return  # auto-repeat
-            self.down_at, self.started, self.spoiled = time.monotonic(), False, False
-            self.timer = threading.Timer(hold_seconds(self.config), self._fire, args=(self.down_at,))
-            self.timer.daemon = True
-            self.timer.start()
-
-    def _fire(self, down_at) -> None:
-        with self.lock:
-            if self.down_at != down_at or self.spoiled or self.started:
-                return
-            self.started = True
-            if not self.enabled():
-                self.spoiled = True  # switched off: behave as if nothing happened
-                return
-        if self.on_start:
-            self.on_start()
-        self.on_press()  # start
-
-    def key_up(self) -> None:
-        with self.lock:
-            fire = self.started and not self.spoiled
-            if self.timer:
-                self.timer.cancel()
-            self.down_at, self.started, self.spoiled, self.timer = None, False, False, None
-        if fire:
-            self.on_press()  # stop and paste
-
-    def other_down(self) -> None:
-        with self.lock:
-            if self.down_at is None or self.spoiled:
-                return
-            self.spoiled = True  # the hold key + another key: a shortcut, not hold-to-talk
-            cancel = self.started
-        if cancel:
-            self.on_cancel()  # cancel the dictation already running

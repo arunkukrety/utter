@@ -6,7 +6,7 @@
 
 ---
 
-- **Press, speak, press.** Alt+D (Option+D on a Mac) starts and stops a dictation, or hold Alt (Option) on its own, speak, and let go.
+- **Press, speak, press.** Alt+D (Option+D on a Mac) starts and stops a dictation.
 - **Clean text.** Filler words and false starts are dropped and your corrections applied ("five, no, six" → "six").
 - **Nothing gets lost.** Every dictation is also copied to the clipboard and saved to a local History.
 - **English, or English + Hindi.** In mixed mode it follows you between the two mid-sentence, and writes Hindi as Roman Hinglish ("kal meeting hai") or Devanagari, your choice.
@@ -34,12 +34,9 @@ Updates then arrive with your normal `sudo apt upgrade`. Open **Utter** from you
 | | |
 |---|---|
 | **Alt+D** (⌥D) | start dictating; press again to stop |
-| **Hold Alt** (⌥) | hold on its own for half a second, speak, release to finish |
 | Utter icon in the top bar / menu bar / tray | History, copy the last dictation, Settings, quit |
 
-**Settings** has your Utter key, the shortcut, hold to talk, start at login, the language and the microphone.
-
-On Linux, hold-to-talk needs a one-time helper that watches the Alt key: `sudo /usr/lib/utter/install-hold.sh`.
+**Settings** has your Utter key, the shortcut, start at login, the language and the microphone.
 
 ## Privacy
 

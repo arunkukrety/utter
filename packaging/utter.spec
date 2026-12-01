@@ -55,7 +55,7 @@ if MAC:
             "CFBundleVersion": VERSION,
             "LSUIElement": True,  # menu bar app: no Dock icon
             "LSMinimumSystemVersion": "11.0",
-            "NSMicrophoneUsageDescription": "Utter listens while you hold the shortcut, to turn your speech into text.",
+            "NSMicrophoneUsageDescription": "Utter listens while you dictate, to turn your speech into text.",
             "NSHighResolutionCapable": True,
         },
     )

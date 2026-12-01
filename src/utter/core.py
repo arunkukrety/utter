@@ -454,7 +454,7 @@ async def main() -> None:
         presses["n"] += 1
         toggle.set()
 
-    def on_cancel() -> None:  # Alt+X (`utter cancel`), or on hold-to-talk another key while the hold key is down
+    def on_cancel() -> None:  # Alt+X (`utter cancel`)
         if DICTATION["running"] and not DICTATION["cancelled"]:
             DICTATION["cancelled"] = True
             LOG("dictation cancelled")

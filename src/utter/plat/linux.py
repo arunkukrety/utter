@@ -10,9 +10,6 @@ PASTE_SETTLE_S = 0.01  # clipboard margin before Ctrl+V
 PASTE_KEY_DELAY = "5"  # ms between the Ctrl+V key events (ydotool's default is ~12)
 os.environ.setdefault("YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket")
 PASTE_KEYS = "Ctrl+V"
-HOLD_KEY = "Alt"
-HOLD_NOTE = ("Alt with any other key (Alt+Tab, Alt+D) never starts it. Needs the one-time helper: "
-             "sudo /usr/lib/utter/install-hold.sh")
 LOG = lambda m: print(f"{time.strftime('%H:%M:%S')} {m}", flush=True)
 
 
@@ -70,16 +67,12 @@ def _playing() -> dict:
         out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True, text=True,
                              timeout=2).stdout
         streams = json.loads(out or "[]")
-        # the interpreter's sinks: the call going in to be translated must stay loud, and so must your voice going out
-        # to the call; the call's copy on your speakers (a loopback stream) is the one turned down
-        call = {line.split("\t")[0] for line in subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True,
-                text=True, timeout=2).stdout.splitlines() if line.split("\t")[1:2] in (["utter_call"], ["utter_voice"])}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {}
     return {s["index"]: [int(c.get("value", 0)) for c in (s.get("volume") or {}).values()]
-            for s in streams if not s.get("corked") and str(s.get("sink")) not in call
-            and (s.get("properties") or {}).get("application.process.binary") not in ("paplay", "pacat")
-            and s.get("volume")}  # pacat: the interpreter's translated voices
+            for s in streams if not s.get("corked")
+            and (s.get("properties") or {}).get("application.process.binary") != "paplay"
+            and s.get("volume")}
 
 
 def _set_volume(index: int, volumes: list) -> None:
@@ -254,10 +247,46 @@ EXTRA_KEYS = [("meeting_hotkey_checked", "<Alt>m", "meeting", "Utter: start or s
                "Press Alt+M to start meeting notes, and again to stop."),
               ("pause_hotkey_checked", "<Alt>p", "pause", "Utter: pause or resume meeting notes",
                "Press Alt+P to pause meeting notes, and again to resume."),
-              ("interpret_hotkey_checked", "<Alt>i", "interpret", "Utter: interpreter on or off",
-               "Press Alt+I to turn the live interpreter on, and again to turn it off."),
               ("cancel_hotkey_checked", "<Alt>x", "cancel", "Utter: cancel dictation or meeting notes",
                "Press Alt+X to cancel a dictation or meeting notes.")]
+
+
+def _forget_removed() -> None:
+    """Once per user, undo what the removed features left behind: the interpreter's Alt+I shortcut (and, after a crash
+    while it was on, its virtual microphone and the saved default mic and speakers), and the hold-to-talk switch, which
+    turns a still-installed hold helper quiet."""
+    if _setting("removed_features_cleaned"):
+        return
+    _save_setting("hold_to_talk", False)  # an old utter-hold service reads this at each press
+    entries = _entries()
+    if entries is not None:
+        path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/utter-interpret/"
+        if any(p == path for p, *_ in entries):
+            _gset("reset-recursively", f"{GNOME_KEYS}.custom-keybinding:{path}")
+            _gset("set", GNOME_KEYS, "custom-keybindings", str([p for p, *_ in entries if p != path]))
+            LOG("removed the interpreter's Alt+I shortcut")
+    try:
+        for line in subprocess.run(["pactl", "list", "short", "modules"], capture_output=True, text=True,
+                                   timeout=5).stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) > 2 and any(name in parts[2] for name in ("utter_voice", "utter_mic", "utter_call")):
+                subprocess.run(["pactl", "unload-module", parts[0]], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for name, command in (("interpreter-mic", "set-default-source"), ("interpreter-speakers", "set-default-sink")):
+        path = os.path.join(DATA, name)
+        try:
+            with open(path) as f:
+                device = f.read().strip()
+            if device:
+                subprocess.run(["pactl", command, device], timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    _save_setting("removed_features_cleaned", True)
 
 
 def _bind_extra_keys() -> None:
@@ -331,6 +360,10 @@ def start_keys(on_press, on_cancel) -> None:
     """Presses arrive as signals (wired in __main__). First run on GNOME: bind Alt+D to `utter`, unless Utter already
     has a shortcut or Alt+D is taken. Runs once per user; change it later in Settings. Alt+M (meeting notes) and Alt+X
     (cancel) likewise."""
+    try:
+        _forget_removed()
+    except (OSError, ValueError, SyntaxError, subprocess.TimeoutExpired) as exc:
+        LOG(f"could not clean up removed features: {exc}")
     try:
         _bind_extra_keys()
     except (OSError, ValueError, SyntaxError, subprocess.TimeoutExpired) as exc:

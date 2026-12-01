@@ -1,18 +1,16 @@
-"""Windows: the shortcut is a system hotkey (RegisterHotKey, so the app in front never sees Alt+D), hold-to-talk is a
-pynput listener watching Alt alone, pasting is Ctrl+V, start at login is the Run registry key.
+"""Windows: the shortcut is a system hotkey (RegisterHotKey, so the app in front never sees Alt+D), pasting is Ctrl+V,
+start at login is the Run registry key.
 
 Windows opens an app's menu bar when Alt is pressed and released with nothing in between that it saw, which would
 swallow the paste. So when Utter takes an Alt press for itself it sends an unassigned key (0xE8, as AutoHotkey does)
 while Alt is still down, and the release no longer counts as an Alt tap."""
 import ctypes, os, sys, threading, time
 
-from .desktop import Hold, LOG, keyboard, list_mics, notify, open_mic, press_paste, read_setting, save_setting  # noqa: F401
+from .desktop import LOG, keyboard, list_mics, notify, open_mic, press_paste, read_setting, save_setting  # noqa: F401
 
 CONFIG = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Utter")
 DATA = os.path.join(os.environ.get("LOCALAPPDATA") or CONFIG, "Utter")
 PASTE_KEYS = "Ctrl+V"
-HOLD_KEY = "Alt"
-HOLD_NOTE = "Alt with any other key (Alt+Tab, Alt+D) never starts it."
 DEFAULT_SHORTCUT = "alt+d"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 MODS = {"alt": 0x1, "ctrl": 0x2, "shift": 0x4, "super": 0x8}
@@ -118,25 +116,10 @@ def set_shortcut(combo: str) -> str:
 
 
 def start_keys(on_press, on_cancel) -> None:
-    from pynput import keyboard as kb
-    from pynput.keyboard import Key
     HOTKEY["on_press"] = on_press
     if not _register(current_shortcut()) and not read_setting(CONFIG, "hotkey_checked"):
         notify("Alt+D is already used by another app. Pick a shortcut in Utter's Settings.")
     save_setting(CONFIG, "hotkey_checked", True)
-    alts = (Key.alt, Key.alt_l, Key.alt_r, Key.alt_gr)
-    hold = Hold(CONFIG, on_press, on_cancel, on_start=mask_alt)
-
-    def down(key, injected=False):
-        if injected:
-            return  # Utter's own Ctrl+V and the 0xE8 mask
-        hold.key_down() if key in alts else hold.other_down()
-
-    def up(key, injected=False):
-        if not injected and key in alts:
-            hold.key_up()
-
-    kb.Listener(on_press=down, on_release=up, daemon=True).start()
 
 
 def should_run() -> bool:

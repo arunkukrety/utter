@@ -30,11 +30,10 @@ Updated 2026-11-24. Done items move to the bottom.
 - [ ] **Provider privacy:** OpenRouter zero-data-retention, a stricter Surplus privacy level (requests go out with
       `x-si-privacy-level: none` today).
 - [ ] Retention for saved dictations — only if saving stays on.
+- [ ] **Server: drop the interpreter.** The app no longer has it (removed 2026-12-02, with hold-to-talk); the server
+      still serves `mode=interpret` and `mode=live` (Groq Whisper, ElevenLabs, Gemini Live) and their tests.
 
 ## Later
-- [ ] **Interpreter, next steps** (v1 is built, 1.0.13): stream the voice so it starts sooner; live subtitles; a
-      voice picker and your own cloned voice; echo cancelling so speakers work without headphones; pick their language by
-      hand; an on-screen indicator; Mac and Windows. Ideas from github.com/wquguru/cicada (Apache-2.0, Python Linux app).
 - [ ] Mac and Windows: meeting capture (ScreenCaptureKit / WASAPI loopback) and the volume fades.
 - [ ] Keyterms for meetings (names like "SKD"), about $0.01/hour through Surplus.
 - [ ] Per-app audio capture for meetings, so notification sounds and other apps stay out.

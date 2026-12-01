@@ -1,15 +1,13 @@
-"""macOS: one pynput keyboard listener does the shortcut (Option+D by default, swallowed so it never types "∂") and
-hold-to-talk (Option alone). Pastes with Cmd+V. Start at login is a LaunchAgent. Needs Accessibility, Input
+"""macOS: one pynput keyboard listener does the shortcut (Option+D by default, swallowed so it never types "∂").
+Pastes with Cmd+V. Start at login is a LaunchAgent. Needs Accessibility, Input
 Monitoring and Microphone, which macOS asks for the first time."""
 import os, subprocess, sys, time
 from xml.sax.saxutils import escape
 
-from .desktop import Hold, LOG, list_mics, notify, open_mic, press_paste, read_setting, save_setting  # noqa: F401
+from .desktop import LOG, list_mics, notify, open_mic, press_paste, read_setting, save_setting  # noqa: F401
 
 CONFIG = DATA = os.path.expanduser("~/Library/Application Support/Utter")
 PASTE_KEYS = "Cmd+V"
-HOLD_KEY = "Option"
-HOLD_NOTE = "Option with any other key never starts it."
 DEFAULT_SHORTCUT = "alt+d"
 PLIST = os.path.expanduser("~/Library/LaunchAgents/ai.utter.app.plist")
 # macOS virtual key codes (ANSI layout), so Option+D is matched by the key, not by the "∂" it would type
@@ -76,7 +74,6 @@ def _check_permission() -> None:
 def start_keys(on_press, on_cancel) -> None:
     from pynput import keyboard
     _check_permission()
-    hold = Hold(CONFIG, on_press, on_cancel)
     held, swallow = set(), [False]
 
     def down(key, injected=False):
@@ -85,9 +82,7 @@ def start_keys(on_press, on_cancel) -> None:
         mod = _mod(key)
         if mod:
             held.add(mod)
-            hold.key_down() if mod == "alt" else hold.other_down()
             return
-        hold.other_down()
         *mods, name = current_shortcut().split("+")
         if name == _name(key) and set(mods) == held:
             swallow[0] = True  # runs before intercept() for the same event
@@ -99,8 +94,6 @@ def start_keys(on_press, on_cancel) -> None:
         mod = _mod(key)
         if mod:
             held.discard(mod)
-            if mod == "alt":
-                hold.key_up()
 
     def intercept(_event_type, event):
         if swallow[0]:

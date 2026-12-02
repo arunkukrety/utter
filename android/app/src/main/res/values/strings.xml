@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="type_service_description">Utter puts what you dictate into the text box you are typing in, and shows its mic while a keyboard is open. It does not read or keep anything else on your screen.</string>
+</resources>

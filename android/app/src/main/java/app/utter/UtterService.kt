@@ -26,7 +26,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Toast
 
 /** The floating mic and the recording. A foreground service started from the app while it is open, so the mic may
  *  be used later from over any app. Everything happens in the one circle: tap to record, tap again to finish (the
@@ -230,7 +229,7 @@ class UtterService : Service() {
         val r = Recorder(this)
         if (runCatching { r.start() }.isFailure) {
             r.cancel()
-            toast("The mic is busy in another app")
+            signal(true)
             return
         }
         recorder = r
@@ -251,7 +250,7 @@ class UtterService : Service() {
             call?.cancel()
             call = null
             refreshBubble()
-            toast("Didn't catch that")
+            signal(true)
             return
         }
         waiting = true // the circle shows the dots until the text is in
@@ -267,10 +266,10 @@ class UtterService : Service() {
             Prefs.addHistory(text)
             if (TypeService.instance?.insert(text) != true) {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Utter", text))
-                toast("Copied. Paste it where you want it.")
+                signal(false) // on the clipboard: paste it
             }
         } else if (problem != null) {
-            toast(problem)
+            signal(true)
         }
     }
 
@@ -292,5 +291,9 @@ class UtterService : Service() {
         runCatching { v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)) }
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    /** Feedback stays on the circle: nothing else ever shows on screen. */
+    private fun signal(problem: Boolean) {
+        bubble?.flash(problem)
+        if (problem) { buzz(); main.postDelayed({ buzz() }, 120) }
+    }
 }

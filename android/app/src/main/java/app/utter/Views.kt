@@ -91,6 +91,16 @@ class BubbleView(context: Context) : View(context) {
         isClickable = true
     }
 
+    private var flashColor = RED
+    private var flashUntil = 0L
+
+    /** A short ring around the idle circle in place of a message: red when something went wrong, white when the text went to the clipboard. */
+    fun flash(problem: Boolean) {
+        flashColor = if (problem) RED else SNOW
+        flashUntil = SystemClock.uptimeMillis() + 900
+        invalidate()
+    }
+
     /** A new mic level, 0..1, about 20 times a second while recording. */
     fun push(level: Float) {
         history.add(level)
@@ -108,6 +118,14 @@ class BubbleView(context: Context) : View(context) {
             State.IDLE -> {
                 val m = r * 1.05f
                 Mark.draw(c, cx - m / 2, cy - m / 2, m, SNOW)
+                val left = flashUntil - SystemClock.uptimeMillis()
+                if (left > 0) {
+                    ring.color = flashColor
+                    ring.alpha = (255 * minOf(1f, left / 450f)).toInt()
+                    c.drawCircle(cx, cy, r - ring.strokeWidth / 2, ring)
+                    ring.color = RED
+                    postInvalidateOnAnimation()
+                }
             }
             State.RECORDING -> {
                 c.drawCircle(cx, cy, r - ring.strokeWidth / 2, ring)

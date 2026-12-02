@@ -91,6 +91,17 @@ class ServerAsyncTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(s,'call',AsyncMock(side_effect=TimeoutError())):
             self.assertEqual(await s.clean('Please call tomorrow.','groq'),'Please call tomorrow.')
 
+    async def test_devanagari_rule_only_for_devanagari_text(self):
+        prompts={}
+        async def call(host,method,path,body,headers,*args):
+            m=json.loads(body)['messages'];prompts.setdefault(m[1]['content'],m[0]['content'])
+            return (200,b'{"choices":[{"message":{"content":"ok"}}]}')
+        with patch.object(s,'call',call):
+            await s.clean('कल मीटिंग है','groq');await s.clean('Please call tomorrow.','groq')
+        hindi,english=prompts['<transcript>\nकल मीटिंग है\n</transcript>'],prompts['<transcript>\nPlease call tomorrow.\n</transcript>']
+        self.assertIn(s.DEVANAGARI_RULE,hindi);self.assertEqual(english,s.CLEANUP_PROMPT)
+        self.assertTrue(hindi.endswith(s.CLEANUP_PROMPT.rstrip('\n').split('\n')[-1]))
+
     async def test_transport_actual_async_concurrency_and_keepalive(self):
         arrived=0;all_arrived=asyncio.Event();release=asyncio.Event();peers=set()
         async def handler(req):

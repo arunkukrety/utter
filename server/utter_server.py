@@ -190,6 +190,19 @@ CLEANUP_PROMPT = os.environ.get("CLEANUP_PROMPT") or open(os.path.join(os.path.d
 _lines = CLEANUP_PROMPT.rstrip("\n").split("\n")
 CLEANUP_PROMPT_ROMAN = "\n".join(_lines[:-1] + [open(os.path.join(os.path.dirname(__file__), "hinglish_rule.txt")).read().strip(),
                                                  _lines[-1]])  # before "Reply with only the cleaned text."
+# Hindi in Devanagari, for apps whose Hindi setting is Devanagari ("कल meeting है"). The general rules and their
+# examples are all English, so on Devanagari text the models kept Hindi fillers and corrections and left English words
+# the way AssemblyAI spells them ("मीटिंग"). Added only when the transcript has Devanagari in it, so English
+# dictations get exactly the prompt they always did. Kept here, not in a file: the installed autodeploy copies a fixed
+# list of files.
+DEVANAGARI_RULE = """- This text has Hindi in Devanagari. Clean the Hindi with every rule above, and write Hindi words in Devanagari:
+  - Remove Hindi fillers and hesitations: अं, उम, मतलब, यानी, and वो, अच्छा or तो when they only fill a pause; and a word said twice while hesitating ("वो वो फाइल" becomes "वो file"). Keep them when they carry meaning: "इसका मतलब क्या है?" stays.
+  - Apply Hindi self-corrections: "कल पाँच बजे, नहीं, छह बजे मिलते हैं" becomes "कल छह बजे मिलते हैं।"; "उसे भेज दो, अरे नहीं, रहने दो" becomes "रहने दो।"
+  - Drop a sentence the speaker abandoned: "मैं सोच रहा था कि— अच्छा, रिपोर्ट भेज दो" becomes "report भेज दो।"
+  - Write English words in English letters, the way the speaker would type them, and Hindi words in Devanagari: "कल मीटिंग है, प्लीज़ स्लाइड्स रेडी रखना" becomes "कल meeting है, please slides ready रखना।"; "डिप्लॉय का स्टेटस चेक करो" becomes "deploy का status check करो।" Hindi words stay Hindi: never translate a word into the other language.
+  - End a Hindi sentence with "।" and a question with "?", and add commas where the speaker paused between parts of a sentence."""
+CLEANUP_PROMPT_DEVANAGARI = "\n".join(_lines[:-1] + [DEVANAGARI_RULE, _lines[-1]])
+DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 
 HOSTS = ("api.elevenlabs.io", "api.groq.com", "api.surplusintelligence.ai", "openrouter.ai", "api.cartesia.ai", "api.cerebras.ai")
 # One session per event loop. Bound socket growth without the old five-thread queue.
@@ -439,7 +452,7 @@ URDU_SCRIPT = re.compile(r"[\u0600-\u06ff]")  # AssemblyAI with no language hint
 
 async def _clean(text: str, provider: str = "groq", roman: bool = False) -> str:
     t0 = time.monotonic()
-    prompt = CLEANUP_PROMPT_ROMAN if roman else CLEANUP_PROMPT
+    prompt = CLEANUP_PROMPT_ROMAN if roman else CLEANUP_PROMPT_DEVANAGARI if DEVANAGARI.search(text) else CLEANUP_PROMPT
     if URDU_SCRIPT.search(text):  # the general prompt rule alone was ignored on short sentences; say it for this one
         prompt += ("\nThis text is Hindi that the transcriber wrote in Urdu script. Write it in "
                    + ("Roman letters" if roman else "Devanagari") + ", same words.")

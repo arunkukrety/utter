@@ -29,7 +29,8 @@ import android.view.WindowManager
 import android.widget.Toast
 
 /** The floating mic and the recording. A foreground service started from the app while it is open, so the mic may
- *  be used later from over any app. The mic itself is on only between a tap on the bubble and the tick. */
+ *  be used later from over any app. Everything happens in the one circle: tap to record, tap again to finish (the
+ *  text is typed in), hold to cancel, drag to move. The mic itself is on only between the two taps. */
 class UtterService : Service() {
     companion object {
         var instance: UtterService? = null
@@ -45,7 +46,6 @@ class UtterService : Service() {
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private var bubble: BubbleView? = null
-    private var pill: PillView? = null
     private var recorder: Recorder? = null
     private var call: ServerCall? = null
     private var keyboardOpen = false
@@ -56,7 +56,7 @@ class UtterService : Service() {
     private val tick = object : Runnable {
         override fun run() {
             val r = recorder ?: return
-            pill?.push(r.level(), SystemClock.elapsedRealtime() - started)
+            bubble?.push(r.level())
             main.postDelayed(this, 50)
         }
     }
@@ -114,11 +114,11 @@ class UtterService : Service() {
         PixelFormat.TRANSLUCENT,
     )
 
-    /** Shown while a keyboard is open (or always, when TypeService is off) and while the text is being written; never
-     *  while recording, when the pill takes its place. Sits where it was last dragged to. */
+    /** Shown while a keyboard is open (or always, when TypeService is off), and all through a recording and the wait
+     *  for its text. Sits where it was last dragged to. */
     fun refreshBubble() {
-        val show = pill == null && Prefs.micOn && Settings.canDrawOverlays(this) &&
-            (TypeService.instance == null || keyboardOpen || waiting)
+        val show = Prefs.micOn && Settings.canDrawOverlays(this) &&
+            (TypeService.instance == null || keyboardOpen || waiting || recorder != null)
         if (!show) {
             removeBubble()
             return
@@ -132,7 +132,11 @@ class UtterService : Service() {
         } else {
             runCatching { wm.updateViewLayout(b, p) }
         }
-        bubble?.let { if (it.busy != waiting) it.busy = waiting }
+        bubble?.state = when {
+            recorder != null -> BubbleView.State.RECORDING
+            waiting -> BubbleView.State.BUSY
+            else -> BubbleView.State.IDLE
+        }
     }
 
     private val bubbleSize get() = dp(64)
@@ -155,6 +159,14 @@ class UtterService : Service() {
         private var startX = 0
         private var startY = 0
         private var dragging = false
+        private var held = false
+        private val hold = Runnable {
+            if (!dragging && recorder != null) {
+                held = true
+                buzz()
+                cancelRecording()
+            }
+        }
 
         override fun onTouch(view: View, e: MotionEvent): Boolean {
             val lp = view.layoutParams as? WindowManager.LayoutParams ?: return false
@@ -165,23 +177,35 @@ class UtterService : Service() {
                     startX = lp.x
                     startY = lp.y
                     dragging = false
+                    held = false
+                    main.postDelayed(hold, 550)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
                     val dy = e.rawY - downY
-                    if (!dragging && dx * dx + dy * dy > dp(10) * dp(10)) dragging = true
+                    if (!dragging && dx * dx + dy * dy > dp(10) * dp(10)) {
+                        dragging = true
+                        main.removeCallbacks(hold)
+                    }
                     if (dragging) {
                         lp.x = (startX + dx).toInt()
                         lp.y = (startY + dy).toInt().coerceIn(dp(40), resources.displayMetrics.heightPixels - bubbleSize)
                         runCatching { wm.updateViewLayout(view, lp) }
                     }
                 }
+                MotionEvent.ACTION_CANCEL -> main.removeCallbacks(hold)
                 MotionEvent.ACTION_UP -> {
-                    if (dragging) {
+                    main.removeCallbacks(hold)
+                    if (held) {
+                        // the hold already cancelled the recording
+                    } else if (dragging) {
                         Prefs.side = if (lp.x + bubbleSize / 2 < resources.displayMetrics.widthPixels / 2) "left" else "right"
                         if (keyboardOpen) Prefs.bubbleLift = (keyboardTop - lp.y).coerceAtLeast(bubbleSize / 2)
                         else Prefs.bubbleY = lp.y
                         refreshBubble()
+                    } else if (recorder != null) {
+                        view.performClick()
+                        finishRecording()
                     } else if (!waiting) {
                         view.performClick()
                         startRecording()
@@ -198,7 +222,7 @@ class UtterService : Service() {
     }
 
     fun startRecording() {
-        if (pill != null) return
+        if (recorder != null || waiting) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || Prefs.key.isBlank()) {
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
@@ -212,16 +236,8 @@ class UtterService : Service() {
         recorder = r
         buzz()
         call = ServerCall { text, _, problem -> onReply(text, problem) }.also { it.open() }
-        removeBubble()
-        val w = dp(296)
-        val h = dp(64)
-        val v = PillView(this, onCancel = { cancelRecording() }, onDone = { finishRecording() })
-        val p = params(w, h).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = if (keyboardOpen) keyboardTop - h - dp(8) else (resources.displayMetrics.heightPixels * 0.6f).toInt()
-        }
-        runCatching { wm.addView(v, p) }.onSuccess { pill = v }
         started = SystemClock.elapsedRealtime()
+        refreshBubble()
         main.post(tick)
     }
 
@@ -234,19 +250,19 @@ class UtterService : Service() {
         if (audio == null) {
             call?.cancel()
             call = null
-            closePill()
+            refreshBubble()
             toast("Didn't catch that")
             return
         }
-        waiting = true // the pill goes; the floating mic shows the dots until the text is in
-        closePill()
+        waiting = true // the circle shows the dots until the text is in
+        refreshBubble()
         call?.send(audio)
     }
 
     private fun onReply(text: String?, problem: String?) {
         call = null
         waiting = false
-        closePill()
+        refreshBubble()
         if (text != null) {
             Prefs.addHistory(text)
             if (TypeService.instance?.insert(text) != true) {
@@ -265,12 +281,6 @@ class UtterService : Service() {
         recorder = null
         call?.cancel()
         call = null
-        closePill()
-    }
-
-    private fun closePill() {
-        pill?.let { runCatching { wm.removeView(it) } }
-        pill = null
         refreshBubble()
     }
 

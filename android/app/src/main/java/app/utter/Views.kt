@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
-import android.view.MotionEvent
 import android.view.View
 import kotlin.math.max
 import kotlin.math.sin
@@ -50,20 +49,38 @@ class LogoView(context: Context, private val sizeDp: Int) : View(context) {
     }
 }
 
-/** The floating mic: a translucent charcoal circle with the mark. While the server writes the text it shows three
- *  rising dots in place of the mark. */
+/** The floating mic, the only thing Utter shows over other apps. A translucent charcoal circle with the mark; while
+ *  recording, a red ring and five live voice bars (the middle bar is now, the outer ones a moment ago, so speech
+ *  ripples outward); while the server writes the text, three rising dots. */
 class BubbleView(context: Context) : View(context) {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    enum class State { IDLE, RECORDING, BUSY }
+
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = CHARCOAL
         setShadowLayer(context.dpf(5f), 0f, context.dpf(2f), 0x40000000)
     }
-    private var busySince = 0L
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = RED
+        style = Paint.Style.STROKE
+        strokeWidth = context.dpf(2.5f)
+    }
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val history = ArrayList<Float>()
+    private val bars = FloatArray(5)
+    private var since = 0L
 
-    var busy: Boolean
-        get() = busySince > 0
-        set(v) {
-            busySince = if (v) SystemClock.uptimeMillis() else 0L
-            contentDescription = if (v) "Utter is writing" else "Dictate with Utter"
+    var state = State.IDLE
+        set(s) {
+            if (s == field) return
+            field = s
+            since = SystemClock.uptimeMillis()
+            history.clear()
+            bars.fill(0f)
+            contentDescription = when (s) {
+                State.IDLE -> "Dictate with Utter"
+                State.RECORDING -> "Recording. Tap to finish, hold to cancel."
+                State.BUSY -> "Utter is writing"
+            }
             invalidate()
         }
 
@@ -74,113 +91,46 @@ class BubbleView(context: Context) : View(context) {
         isClickable = true
     }
 
+    /** A new mic level, 0..1, about 20 times a second while recording. */
+    fun push(level: Float) {
+        history.add(level)
+        if (history.size > 3) history.removeAt(0)
+        invalidate()
+    }
+
     override fun onDraw(c: Canvas) {
-        val r = width / 2f - context.dpf(7f)
+        val d = context.dpf(1f)
+        val r = width / 2f - 7 * d
         val cx = width / 2f
         val cy = height / 2f
-        c.drawCircle(cx, cy, r, p)
-        if (busySince == 0L) {
-            val m = r * 1.05f
-            Mark.draw(c, cx - m / 2, cy - m / 2, m, SNOW)
-            return
-        }
-        val d = context.dpf(1f)
-        val t = (SystemClock.uptimeMillis() - busySince) / 1000f
-        for (i in 0 until 3) {
-            val lift = max(0f, sin(t * 6f - i * 0.7f))
-            dot.color = Color.argb((255 * (0.45f + 0.55f * lift)).toInt(), 245, 245, 245)
-            c.drawCircle(cx - 8 * d + i * 8 * d, cy - 3.5f * d * lift + d, 2.6f * d, dot)
-        }
-        postInvalidateOnAnimation()
-    }
-
-    private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
-}
-
-/** The recording pill: cancel, red dot, live voice bars, the clock, and a white tick to finish. While the server
- *  works it shows only three rising dots. */
-class PillView(context: Context, private val onCancel: () -> Unit, private val onDone: () -> Unit) : View(context) {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD6D3CD.toInt(); textSize = context.dpf(14f) }
-    private val levels = FloatArray(14)
-    private var elapsed = 0L
-    private var finishingSince = 0L
-
-    init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
-        contentDescription = "Recording. Tap the tick to finish."
-    }
-
-    fun push(level: Float, elapsedMs: Long) {
-        System.arraycopy(levels, 1, levels, 0, levels.size - 1)
-        levels[levels.size - 1] = level
-        elapsed = elapsedMs
-        invalidate()
-    }
-
-    fun finishing() {
-        finishingSince = SystemClock.uptimeMillis()
-        invalidate()
-    }
-
-    override fun onDraw(c: Canvas) {
-        val d = context.dpf(1f)
-        val h = height.toFloat()
-        val cy = h / 2
-        val inset = 6 * d
-        p.color = CHARCOAL
-        p.setShadowLayer(8 * d, 0f, 3 * d, 0x55000000)
-        val body = if (finishingSince > 0) RectF(width / 2f - 38 * d, inset, width / 2f + 38 * d, h - inset)
-                   else RectF(inset, inset, width - inset, h - inset)
-        c.drawRoundRect(body, body.height() / 2, body.height() / 2, p)
-        p.clearShadowLayer()
-        if (finishingSince > 0) {
-            val t = (SystemClock.uptimeMillis() - finishingSince) / 1000f
-            for (i in 0 until 3) {
-                val lift = max(0f, sin(t * 6f - i * 0.7f))
-                p.color = Color.argb((255 * (0.45f + 0.55f * lift)).toInt(), 245, 245, 245)
-                c.drawCircle(width / 2f - 10 * d + i * 10 * d, cy - 4 * d * lift + d, 3 * d, p)
+        c.drawCircle(cx, cy, r, fill)
+        when (state) {
+            State.IDLE -> {
+                val m = r * 1.05f
+                Mark.draw(c, cx - m / 2, cy - m / 2, m, SNOW)
             }
-            postInvalidateOnAnimation()
-            return
+            State.RECORDING -> {
+                c.drawCircle(cx, cy, r - ring.strokeWidth / 2, ring)
+                ink.color = SNOW
+                for (i in bars.indices) {
+                    val age = kotlin.math.abs(i - bars.size / 2)
+                    val goal = if (history.size > age) history[history.size - 1 - age] else 0f
+                    bars[i] += (goal - bars[i]) * 0.5f
+                    val h = 4 * d + 18 * d * bars[i]
+                    val x = cx - 13 * d + i * 6 * d
+                    c.drawRoundRect(RectF(x - 1.5f * d, cy - h / 2, x + 1.5f * d, cy + h / 2), 1.5f * d, 1.5f * d, ink)
+                }
+                postInvalidateOnAnimation()
+            }
+            State.BUSY -> {
+                val t = (SystemClock.uptimeMillis() - since) / 1000f
+                for (i in 0 until 3) {
+                    val lift = max(0f, sin(t * 6f - i * 0.7f))
+                    ink.color = Color.argb((255 * (0.45f + 0.55f * lift)).toInt(), 245, 245, 245)
+                    c.drawCircle(cx - 8 * d + i * 8 * d, cy - 3.5f * d * lift + d, 2.6f * d, ink)
+                }
+                postInvalidateOnAnimation()
+            }
         }
-        // cancel: a quiet circle with an x
-        val left = body.left + 6 * d + 20 * d
-        p.color = 0x1FFFFFFF
-        c.drawCircle(left, cy, 20 * d, p)
-        p.color = SNOW
-        p.strokeWidth = 1.8f * d
-        p.strokeCap = Paint.Cap.ROUND
-        c.drawLine(left - 5 * d, cy - 5 * d, left + 5 * d, cy + 5 * d, p)
-        c.drawLine(left + 5 * d, cy - 5 * d, left - 5 * d, cy + 5 * d, p)
-        // done: a white circle with a charcoal tick
-        val right = body.right - 6 * d - 20 * d
-        p.color = Color.WHITE
-        c.drawCircle(right, cy, 20 * d, p)
-        p.color = CHARCOAL
-        p.strokeWidth = 2.2f * d
-        c.drawLine(right - 6 * d, cy + 0.5f * d, right - 2 * d, cy + 4.5f * d, p)
-        c.drawLine(right - 2 * d, cy + 4.5f * d, right + 6 * d, cy - 4.5f * d, p)
-        // red dot, bars, clock
-        p.color = RED
-        var x = left + 20 * d + 14 * d
-        c.drawCircle(x, cy, 4.5f * d, p)
-        x += 12 * d
-        p.color = SNOW
-        for (lv in levels) {
-            val bh = 4 * d + 20 * d * lv
-            c.drawRoundRect(RectF(x, cy - bh / 2, x + 3 * d, cy + bh / 2), 1.5f * d, 1.5f * d, p)
-            x += 6 * d
-        }
-        val s = elapsed / 1000
-        c.drawText("${s / 60}:${"%02d".format(s % 60)}", x + 6 * d, cy + 5 * d, text)
-    }
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.action == MotionEvent.ACTION_UP && finishingSince == 0L) {
-            val zone = context.dpf(64f)
-            if (e.x < zone) onCancel() else if (e.x > width - zone) onDone()
-        }
-        return true
     }
 }

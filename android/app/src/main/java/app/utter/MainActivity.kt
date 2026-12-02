@@ -75,14 +75,18 @@ class MainActivity : Activity() {
             addView(root)
         }
         scroll.setOnApplyWindowInsetsListener { _, insets ->
-            @Suppress("DEPRECATION")
-            val (top, bottom) = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).let { it.top to it.bottom }
-                                else insets.systemWindowInsetTop to insets.systemWindowInsetBottom
+            val (top, bottom) = bars(insets)
             root.setPadding(dp(20), top + dp(20), dp(20), bottom + dp(28))
             insets
         }
         setContentView(scroll)
     }
+
+    /** The status and navigation bar heights: the app draws edge to edge on Android 15. */
+    @Suppress("DEPRECATION")
+    private fun bars(insets: WindowInsets): Pair<Int, Int> =
+        if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).let { it.top to it.bottom }
+        else insets.systemWindowInsetTop to insets.systemWindowInsetBottom
 
     // ---- building blocks ----
     private fun text(s: String, size: Float = 15f, color: Int = INK, bold: Boolean = false) = TextView(this).apply {

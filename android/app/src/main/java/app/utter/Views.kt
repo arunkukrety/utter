@@ -50,25 +50,51 @@ class LogoView(context: Context, private val sizeDp: Int) : View(context) {
     }
 }
 
-/** The floating mic: a charcoal circle with the mark, at the edge of the screen. */
+/** The floating mic: a translucent charcoal circle with the mark. While the server writes the text it shows three
+ *  rising dots in place of the mark. */
 class BubbleView(context: Context) : View(context) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = CHARCOAL
-        setShadowLayer(context.dpf(5f), 0f, context.dpf(2f), 0x55000000)
+        setShadowLayer(context.dpf(5f), 0f, context.dpf(2f), 0x40000000)
     }
+    private var busySince = 0L
+
+    var busy: Boolean
+        get() = busySince > 0
+        set(v) {
+            busySince = if (v) SystemClock.uptimeMillis() else 0L
+            contentDescription = if (v) "Utter is writing" else "Dictate with Utter"
+            invalidate()
+        }
 
     init {
         setLayerType(LAYER_TYPE_SOFTWARE, null) // for the shadow
+        alpha = 0.7f
         contentDescription = "Dictate with Utter"
         isClickable = true
     }
 
     override fun onDraw(c: Canvas) {
         val r = width / 2f - context.dpf(7f)
-        c.drawCircle(width / 2f, height / 2f, r, p)
-        val m = r * 1.05f
-        Mark.draw(c, width / 2f - m / 2, height / 2f - m / 2, m, SNOW)
+        val cx = width / 2f
+        val cy = height / 2f
+        c.drawCircle(cx, cy, r, p)
+        if (busySince == 0L) {
+            val m = r * 1.05f
+            Mark.draw(c, cx - m / 2, cy - m / 2, m, SNOW)
+            return
+        }
+        val d = context.dpf(1f)
+        val t = (SystemClock.uptimeMillis() - busySince) / 1000f
+        for (i in 0 until 3) {
+            val lift = max(0f, sin(t * 6f - i * 0.7f))
+            dot.color = Color.argb((255 * (0.45f + 0.55f * lift)).toInt(), 245, 245, 245)
+            c.drawCircle(cx - 8 * d + i * 8 * d, cy - 3.5f * d * lift + d, 2.6f * d, dot)
+        }
+        postInvalidateOnAnimation()
     }
+
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
 }
 
 /** The recording pill: cancel, red dot, live voice bars, the clock, and a white tick to finish. While the server

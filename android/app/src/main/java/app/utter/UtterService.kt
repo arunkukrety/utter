@@ -23,6 +23,8 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 
@@ -49,6 +51,7 @@ class UtterService : Service() {
     private var keyboardOpen = false
     private var keyboardTop = 0
     private var started = 0L
+    private var waiting = false // the audio is sent; the bubble shows the dots until the text comes back
 
     private val tick = object : Runnable {
         override fun run() {
@@ -111,26 +114,81 @@ class UtterService : Service() {
         PixelFormat.TRANSLUCENT,
     )
 
-    /** Shown while a keyboard is open (or always, when TypeService is off), and never while recording. */
+    /** Shown while a keyboard is open (or always, when TypeService is off) and while the text is being written; never
+     *  while recording, when the pill takes its place. Sits where it was last dragged to. */
     fun refreshBubble() {
-        val show = pill == null && Prefs.micOn && Settings.canDrawOverlays(this) && (TypeService.instance == null || keyboardOpen)
+        val show = pill == null && Prefs.micOn && Settings.canDrawOverlays(this) &&
+            (TypeService.instance == null || keyboardOpen || waiting)
         if (!show) {
             removeBubble()
             return
         }
-        val size = dp(64)
-        val p = params(size, size).apply {
-            gravity = Gravity.TOP or (if (Prefs.side == "left") Gravity.START else Gravity.END)
-            x = dp(4)
-            y = if (keyboardOpen) keyboardTop - size - dp(4) else (resources.displayMetrics.heightPixels * 0.55f).toInt()
-        }
+        val p = bubbleParams()
         val b = bubble
         if (b == null) {
             val v = BubbleView(this)
-            v.setOnClickListener { startRecording() }
+            v.setOnTouchListener(Dragger())
             runCatching { wm.addView(v, p) }.onSuccess { bubble = v }
         } else {
             runCatching { wm.updateViewLayout(b, p) }
+        }
+        bubble?.let { if (it.busy != waiting) it.busy = waiting }
+    }
+
+    private val bubbleSize get() = dp(64)
+
+    private fun bubbleParams() = params(bubbleSize, bubbleSize).apply {
+        gravity = Gravity.TOP or Gravity.START
+        val screen = resources.displayMetrics
+        x = if (Prefs.side == "left") dp(4) else screen.widthPixels - bubbleSize - dp(4)
+        val lift = Prefs.bubbleLift.takeIf { it > 0 } ?: (bubbleSize + dp(4))
+        y = if (keyboardOpen) keyboardTop - lift
+            else Prefs.bubbleY.takeIf { it >= 0 } ?: (screen.heightPixels * 0.55f).toInt()
+        y = y.coerceIn(dp(40), screen.heightPixels - bubbleSize)
+    }
+
+    /** Tap: start dictating. Drag: move it; on release it snaps to the nearer edge and the spot is remembered (as a
+     *  height above the keyboard when one is open). */
+    private inner class Dragger : View.OnTouchListener {
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var dragging = false
+
+        override fun onTouch(view: View, e: MotionEvent): Boolean {
+            val lp = view.layoutParams as? WindowManager.LayoutParams ?: return false
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX
+                    downY = e.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!dragging && dx * dx + dy * dy > dp(10) * dp(10)) dragging = true
+                    if (dragging) {
+                        lp.x = (startX + dx).toInt()
+                        lp.y = (startY + dy).toInt().coerceIn(dp(40), resources.displayMetrics.heightPixels - bubbleSize)
+                        runCatching { wm.updateViewLayout(view, lp) }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        Prefs.side = if (lp.x + bubbleSize / 2 < resources.displayMetrics.widthPixels / 2) "left" else "right"
+                        if (keyboardOpen) Prefs.bubbleLift = (keyboardTop - lp.y).coerceAtLeast(bubbleSize / 2)
+                        else Prefs.bubbleY = lp.y
+                        refreshBubble()
+                    } else if (!waiting) {
+                        view.performClick()
+                        startRecording()
+                    }
+                }
+            }
+            return true
         }
     }
 
@@ -180,12 +238,14 @@ class UtterService : Service() {
             toast("Didn't catch that")
             return
         }
-        pill?.finishing()
+        waiting = true // the pill goes; the floating mic shows the dots until the text is in
+        closePill()
         call?.send(audio)
     }
 
     private fun onReply(text: String?, problem: String?) {
         call = null
+        waiting = false
         closePill()
         if (text != null) {
             Prefs.addHistory(text)
@@ -199,6 +259,7 @@ class UtterService : Service() {
     }
 
     private fun cancelRecording() {
+        waiting = false
         main.removeCallbacks(tick)
         recorder?.cancel()
         recorder = null

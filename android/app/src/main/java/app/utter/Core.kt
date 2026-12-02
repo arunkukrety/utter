@@ -52,6 +52,12 @@ object Prefs {
     var vibrate: Boolean
         get() = sp.getBoolean("vibrate", true)
         set(v) = sp.edit().putBoolean("vibrate", v).apply()
+    var bubbleLift: Int // how far above the keyboard's top edge the floating mic sits, in px; -1 until moved
+        get() = sp.getInt("bubble_lift", -1)
+        set(v) = sp.edit().putInt("bubble_lift", v).apply()
+    var bubbleY: Int // where it sits when no keyboard position is known, in px from the top; -1 until moved
+        get() = sp.getInt("bubble_y", -1)
+        set(v) = sp.edit().putInt("bubble_y", v).apply()
     var micOn: Boolean
         get() = sp.getBoolean("mic_on", true)
         set(v) = sp.edit().putBoolean("mic_on", v).apply()
